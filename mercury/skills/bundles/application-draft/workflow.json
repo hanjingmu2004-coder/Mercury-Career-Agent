@@ -1,0 +1,27 @@
+{
+  "version": "1.0.0",
+  "inputs": [
+    "resumeId",
+    "jobId"
+  ],
+  "tools": [
+    "applications"
+  ],
+  "steps": [
+    {
+      "key": "draft",
+      "tool": "applications",
+      "label": "Draft application",
+      "arguments": {
+        "resumeId": {
+          "input": "resumeId"
+        },
+        "jobId": {
+          "input": "jobId"
+        }
+      }
+    }
+  ],
+  "output": "draft",
+  "resources": []
+}

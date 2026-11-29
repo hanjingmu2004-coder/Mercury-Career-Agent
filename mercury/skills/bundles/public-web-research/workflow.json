@@ -1,0 +1,23 @@
+{
+  "version": "1.0.0",
+  "inputs": [
+    "query"
+  ],
+  "tools": [
+    "web.search"
+  ],
+  "steps": [
+    {
+      "key": "search",
+      "tool": "web.search",
+      "label": "Search public web",
+      "arguments": {
+        "query": {
+          "input": "query"
+        }
+      }
+    }
+  ],
+  "output": "search",
+  "resources": []
+}

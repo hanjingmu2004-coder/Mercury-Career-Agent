@@ -1,0 +1,33 @@
+{
+  "version": "1.0.0",
+  "inputs": [
+    "resumeId",
+    "jobId",
+    "fit"
+  ],
+  "tools": [
+    "resumes/tailor"
+  ],
+  "steps": [
+    {
+      "key": "tailored",
+      "tool": "resumes/tailor",
+      "label": "Tailor resume",
+      "arguments": {
+        "resumeId": {
+          "input": "resumeId"
+        },
+        "jobId": {
+          "input": "jobId"
+        }
+      },
+      "requires": [
+        {
+          "input": "fit"
+        }
+      ]
+    }
+  ],
+  "output": "tailored",
+  "resources": []
+}

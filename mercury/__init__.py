@@ -1,0 +1,1 @@
+"""Mercury FastAPI career harness."""

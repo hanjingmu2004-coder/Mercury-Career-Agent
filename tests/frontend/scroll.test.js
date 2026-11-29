@@ -8,9 +8,9 @@ const elem=()=>({style:{},children:[],innerHTML:'',addEventListener(){}});
 const elements={'#art':canvas,'#flight-layer':elem(),'#cockpit-hero':elem(),'#orbit-planet':elem(),'#orbit-reticle':elem(),'#orbit-scan-beam':elem(),'#flight-status':elem(),'#story':{style:{},offsetHeight:6768,offsetTop:0,getBoundingClientRect:()=>({top:-y})},'#stage':{offsetHeight:720},'#product':{hidden:false},'#scene':elem(),'#chapters':elem(),'#next':elem(),'#counter':elem()};
 const sandbox={document:{querySelector:s=>elements[s],createElement:()=>({getContext:()=>ctx})},Image:class{},innerWidth:1280,innerHeight:720,performance:{now:()=>10},matchMedia:()=>({matches:false}),addEventListener:(n,f)=>listeners[n]=f,setTimeout:f=>{timers.set(++id,f);return id},clearTimeout:n=>timers.delete(n),requestAnimationFrame:f=>frame=f,window:{scrollTo:o=>{requested=o.top;y=o.top}}};
 sandbox.atob=s=>Buffer.from(s,'base64').toString('binary');
-vm.runInNewContext(fs.readFileSync('assets/terrain-data.js','utf8'),sandbox);
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../../frontend/assets/terrain-data.js'),'utf8'),sandbox);
 assert.equal(sandbox.MercuryTerrain.length,160000);
-vm.runInNewContext(fs.readFileSync('cinema.js','utf8'),sandbox);
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../../frontend/cinema.js'),'utf8'),sandbox);
 const chapter=504;
 function scroll(to){y=to;listeners.scroll();for(const [key,fn] of [...timers]){timers.delete(key);fn()}}
 scroll(130);assert.equal(requested,chapter,'partial downward scrolling completes the next scene');

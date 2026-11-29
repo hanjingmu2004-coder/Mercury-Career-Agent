@@ -1,0 +1,19 @@
+{
+  "version": "1.0.0",
+  "inputs": [],
+  "tools": [
+    "resumes/generate"
+  ],
+  "steps": [
+    {
+      "key": "master",
+      "tool": "resumes/generate",
+      "label": "Generate master resume",
+      "arguments": {}
+    }
+  ],
+  "output": "master",
+  "resources": [
+    "assets/resume-outline.md"
+  ]
+}
