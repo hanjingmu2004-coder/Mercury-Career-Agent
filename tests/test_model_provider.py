@@ -1,6 +1,6 @@
 import httpx
 from mercury.execution.config import Settings
-from mercury.tooling.career import ModelAdapter
+from mercury.tooling.model import ModelAdapter
 
 
 def test_ollama_native_without_api_key(monkeypatch):
@@ -23,5 +23,9 @@ def test_ollama_native_without_api_key(monkeypatch):
     assert seen[0]["think"] is False and seen[0]["options"]["num_ctx"] == cfg.context_window
 
 
-def test_template_mode_does_not_call_provider():
-    assert ModelAdapter(Settings(llm_provider="template")).complete([]) is None
+def test_compatible_mode_without_api_key_does_not_call_provider(monkeypatch):
+    def unexpected_client(**kwargs):
+        raise AssertionError("Unconfigured provider must not create an HTTP client")
+
+    monkeypatch.setattr(httpx, "Client", unexpected_client)
+    assert ModelAdapter(Settings(llm_provider="compatible")).complete([]) is None

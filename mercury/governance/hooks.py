@@ -1,173 +1,188 @@
-"""Typed synchronous lifecycle hooks. Only trusted, in-process handlers are registered."""
+"""Opt-in local hooks and metadata-only lifecycle diagnostics."""
 
-from dataclasses import dataclass, field
-from enum import Enum
-from time import monotonic
-from typing import Callable, Mapping
-from types import MappingProxyType
-from fnmatch import fnmatchcase
-from uuid import UUID
-import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+from typing import Literal
+from uuid import uuid4
 
-from mercury.execution.runtime import HarnessError, now, uid
-
-log = logging.getLogger(__name__)
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
-class Phase(str, Enum):
-    SESSION_START = "SessionStart"
-    SESSION_END = "SessionEnd"
-    USER_PROMPT = "UserPromptSubmit"
-    PRE_PLAN = "PrePlan"
-    POST_PLAN = "PostPlan"
-    CONTEXT_LOADED = "ContextLoaded"
-    PRE_COMPACT = "PreCompact"
-    POST_COMPACT = "PostCompact"
-    PERMISSION = "PermissionRequest"
-    APPROVAL_REQUESTED = "ApprovalRequested"
-    POLICY_CHANGED = "ToolPolicyChanged"
-    SKILL_ACTIVATED = "SkillActivated"
-    SKILL_POLICY_CHANGED = "SkillPolicyChanged"
-    CAPABILITY_GRANTED = "CapabilityGranted"
-    CAPABILITY_USED = "CapabilityUsed"
-    CAPABILITY_REVOKED = "CapabilityRevoked"
-    PRE_TOOL = "PreToolUse"
-    POST_TOOL = "PostToolUse"
-    TOOL_FAILURE = "PostToolUseFailure"
-    PRE_RESPONSE = "PreResponse"
-    REFLECTION = "OnReflection"
-    STOP = "Stop"
-    MEMORY_WRITE = "PreMemoryWrite"
-    HUMAN_CHECKPOINT = "HumanCheckpoint"
+HookPhase = Literal["session_start", "pre_tool", "post_tool", "task_end"]
 
 
-@dataclass(frozen=True)
-class HookContext:
-    user_id: str
-    phase: Phase
-    operation: str
-    correlation_id: str = ""
-    payload: Mapping = field(default_factory=dict, repr=False)
+class Hook(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,60}$")
+    event: HookPhase
+    tool: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,60}$")
+    action: Literal["deny", "command"]
+    argv: list[str] = Field(default_factory=list, max_length=50)
+    timeout: float = Field(default=5, gt=0, le=60)
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if self.tool and self.event not in ("pre_tool", "post_tool"):
+            raise ValueError("A tool filter requires a tool event.")
+        if self.action == "deny":
+            if self.event != "pre_tool" or self.argv:
+                raise ValueError("A declarative deny must be a pre_tool hook without argv.")
+        elif not self.argv or not self.argv[0] or any("\0" in arg for arg in self.argv):
+            raise ValueError("A command hook requires an executable and valid argv.")
+        return self
 
 
-@dataclass(frozen=True)
-class Hook:
-    name: str
-    phase: Phase
-    handler: Callable[[HookContext], None]
-    description: str
-    priority: int = 100
-    gate: bool = True
-    matcher: str = "*"
+class HookConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    hooks: list[Hook] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="after")
+    def unique_ids(self):
+        if len({hook.id for hook in self.hooks}) != len(self.hooks):
+            raise ValueError("Hook IDs must be unique.")
+        return self
 
 
-class HookEngine:
-    def __init__(self, store):
-        self.store = store
-        self._hooks = {}
-        with store.connect() as db:
-            db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS hook_audit (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id TEXT NOT NULL REFERENCES users(id),
-                    at TEXT NOT NULL, event_id TEXT NOT NULL, phase TEXT NOT NULL,
-                    hook TEXT NOT NULL, operation TEXT NOT NULL, correlation_id TEXT NOT NULL,
-                    decision TEXT NOT NULL, duration_ms INTEGER NOT NULL, error_type TEXT
-                );
-                CREATE INDEX IF NOT EXISTS hook_audit_user ON hook_audit(user_id, seq);
-            """
-            )
+class Lifecycle:
+    def __init__(self, workspace, plan_only, config, audit_path: Path | None, warn):
+        self.workspace = workspace
+        self.plan_only = plan_only
+        self.hooks = config.hooks
+        self.audit_path = audit_path
+        self.warn = warn
+        self.invocation = uuid4().hex
+        self.sequence = 0
+        if audit_path is not None:
+            with audit_path.open("a", encoding="utf-8"):
+                pass
 
-    def register(self, hook):
-        if hook.name in self._hooks:
-            raise ValueError("Duplicate hook name")
-        self._hooks[hook.name] = hook
+    def record(self, event, status, **fields):
+        self.sequence += 1
+        entry = {
+            "invocationId": self.invocation,
+            "sequence": self.sequence,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "mode": "plan" if self.plan_only else "act",
+            "status": status,
+            **fields,
+        }
+        if self.audit_path is not None:
+            try:
+                with self.audit_path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(json.dumps(entry) + "\n")
+            except OSError:
+                self.audit_path = None
+                self.warn("Could not write the lifecycle audit log.")
+        return entry
 
-    def catalog(self):
-        return [
-            {
-                "name": h.name,
-                "phase": h.phase.value,
-                "description": h.description,
-                "priority": h.priority,
-                "matcher": h.matcher,
-                "mode": "gate" if h.gate else "observer",
-                "required": h.gate,
-            }
-            for h in sorted(self._hooks.values(), key=lambda h: (h.phase.value, h.priority, h.name))
-        ]
-
-    def inventory(self, user_id):
-        with self.store.connect() as db:
-            rows = db.execute(
-                "SELECT at,event_id AS eventId,phase,hook,operation,correlation_id AS correlationId,"
-                "decision,duration_ms AS durationMs,error_type AS errorType "
-                "FROM hook_audit WHERE user_id=? ORDER BY seq DESC LIMIT 100",
-                (user_id,),
-            ).fetchall()
-        return {"hooks": self.catalog(), "events": [dict(row) for row in rows]}
-
-    def _audit(self, ctx, hook, event_id, decision, elapsed, error=None):
-        # Never store arguments, prompts, credentials, or raw results in hook audit.
-        with self.store.connect() as db:
-            db.execute(
-                "INSERT INTO hook_audit(user_id,at,event_id,phase,hook,operation,correlation_id,decision,duration_ms,error_type) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    ctx.user_id,
-                    now(),
-                    event_id,
-                    ctx.phase.value,
-                    hook.name,
-                    ctx.operation,
-                    ctx.correlation_id,
-                    decision,
-                    elapsed,
-                    error,
-                ),
-            )
-            db.execute(
-                "DELETE FROM hook_audit WHERE user_id=? AND seq NOT IN "
-                "(SELECT seq FROM hook_audit WHERE user_id=? ORDER BY seq DESC LIMIT 500)",
-                (ctx.user_id, ctx.user_id),
-            )
-
-    def emit(self, user_id, phase, operation, correlation_id="", **payload):
-        # IDs may come from requests. Never audit arbitrary caller-supplied strings.
-        try:
-            correlation_id = str(UUID(correlation_id)) if correlation_id else ""
-        except (ValueError, TypeError, AttributeError):
-            correlation_id = ""
-        ctx = HookContext(user_id, phase, operation, correlation_id, MappingProxyType(payload))
-        event_id = uid()
-        for hook in sorted(self._hooks.values(), key=lambda h: (h.priority, h.name)):
-            if hook.phase != phase or not fnmatchcase(operation, hook.matcher):
+    def emit(self, phase: HookPhase, status, *, invoke=True, **fields):
+        event = self.record(phase, status, **fields)
+        if not invoke:
+            return None
+        for hook in self.hooks:
+            if hook.event != phase or (hook.tool and hook.tool != fields.get("tool")):
                 continue
-            start = monotonic()
-            error = None
-            decision = "allow" if hook.gate else "observed"
             try:
-                hook.handler(ctx)
-            except Exception as exc:
-                error = exc
-                decision = "deny" if isinstance(exc, HarnessError) and hook.gate else "error"
-            try:
-                self._audit(
-                    ctx,
-                    hook,
-                    event_id,
-                    decision,
-                    round((monotonic() - start) * 1000),
-                    type(error).__name__ if error else None,
-                )
-            except Exception:
-                # A mandatory gate cannot silently proceed when its audit is unavailable.
-                if hook.gate:
-                    raise HarnessError("Governance audit unavailable.", 503)
-                log.warning("Observer audit failed: %s", hook.name)
-            if error and hook.gate:
-                if isinstance(error, HarnessError):
-                    raise error
-                raise HarnessError("Governance hook failed.", 503) from error
-            if error:
-                log.warning("Observer failed: %s", hook.name)
+                outcome, code = self.run_hook(hook, event)
+            except KeyboardInterrupt:
+                self.record("hook_result", "cancelled", phase=phase, hook=hook.id, **fields)
+                raise
+            details = {} if code is None else {"exitCode": code}
+            self.record("hook_result", outcome, phase=phase, hook=hook.id, **fields, **details)
+            if outcome not in ("passed", "skipped_plan"):
+                self.warn(f"Hook {hook.id} ({phase}): {outcome}.")
+                if phase == "pre_tool":
+                    return f"Hook {hook.id}: {outcome}."
+        return None
+
+    def run_hook(self, hook, event):
+        if hook.action == "deny":
+            return "denied", None
+        if self.plan_only:
+            return "skipped_plan", None
+        decision = self.workspace.command_permission(hook.argv)
+        if decision == "deny":
+            return "policy_denied", None
+        if decision == "confirm" and not self.workspace.registry.approve(
+            f"Run configured hook {hook.id} ({hook.event}, timeout {hook.timeout:g}s)\n"
+            + json.dumps(hook.argv, ensure_ascii=False)
+        ):
+            return "approval_denied", None
+        # Forward only launch-related environment variables, and keep all hook output out
+        # of the transcript, model context, and routine audit records.
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP", "TMPDIR"}
+        }
+        try:
+            result = subprocess.run(
+                hook.argv,
+                cwd=self.workspace.root,
+                input=json.dumps(event).encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=hook.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "timed_out", None
+        except OSError:
+            return "failed_to_start", None
+        if result.returncode == 0:
+            return "passed", 0
+        if result.returncode == 2 and hook.event == "pre_tool":
+            return "denied", 2
+        return "failed", result.returncode
+
+    def tool_trace(self, task_id, name, known):
+        return ToolTrace(self, task_id, name if known else "<unknown>", uuid4().hex)
+
+
+@dataclass
+class ToolTrace:
+    lifecycle: Lifecycle
+    task_id: str
+    name: str
+    call_id: str
+    allowed: bool = False
+    executed: bool = False
+
+    def fields(self):
+        return {"taskId": self.task_id, "tool": self.name, "callId": self.call_id}
+
+    def decision(self, status, reason):
+        self.allowed = status == "allowed"
+        self.lifecycle.record("tool_decision", status, reason=reason, **self.fields())
+
+    def before(self):
+        return self.lifecycle.emit("pre_tool", "pending", **self.fields())
+
+    def result(self, outcome, tool_status=None):
+        fields = self.fields()
+        if outcome == "cancelled":
+            fields["reason"] = "user_interrupt"
+        if isinstance(tool_status, str) and tool_status in {
+            "finished",
+            "timed_out",
+            "written",
+            "unchanged",
+            "updated",
+            "denied",
+            "error",
+            "interrupted",
+            "not_applied",
+            "partial",
+            "rolled_back",
+        }:
+            fields["toolStatus"] = tool_status
+        self.lifecycle.record("tool_result", outcome, **fields)
+
+    def after(self, outcome):
+        self.lifecycle.emit("post_tool", outcome, **self.fields())

@@ -1,2 +1,0 @@
-# Optional browser preview tool. Uses the installed Microsoft Edge browser.
-playwright>=1.49,<2

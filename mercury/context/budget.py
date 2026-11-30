@@ -36,7 +36,10 @@ class TokenBudget:
             self.method = "utf8-byte-conservative"
 
     def count(self, messages):
-        return 8 + sum(8 + self.counter(m["role"]) + self.counter(m["content"]) for m in messages)
+        return 8 + sum(self.message_cost(message) for message in messages)
+
+    def message_cost(self, message):
+        return 8 + self.counter(message["role"]) + self.counter(message["content"])
 
     def enforce(self, messages):
         count = self.count(messages)

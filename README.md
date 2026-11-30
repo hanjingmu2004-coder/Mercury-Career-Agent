@@ -1,82 +1,127 @@
-# Mercury Career Agent — v0.13 (FastAPI / ETCLOVG / Mem0 / ToolHub / Planning / Hooks / Sandbox / Skills)
+# Mercury Coding Agent
 
-English-only full-stack career workflow with a cinematic Mercury product page and an authenticated, ChatGPT-inspired workspace. Python 3.10+ / FastAPI / SQLite; Node.js 18+ is only a convenience launcher and frontend-test runtime.
+Mercury 是面向本地 Git 仓库的 Python 终端编程助手。它可以定位源码、分析问题、提出文件改动，并在你确认后执行修改与验证命令。
 
-## Run locally
+模型循环、工作区工具和操作确认的组织方式参考了 [Claude Code CLI 结构](https://gitee.com/xiaomacoltai/claude-code-source)。
+
+## 启动
+
+需要 Python 3.10+ 和 Git。通过 npm 启动时还需要 Node.js 18+。
 
 ```powershell
-cd D:\005_programs\Mercury-Career-Agent
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 npm run dev
 ```
 
-Open http://localhost:5173. The public product page has a Log in button. Register a local account, then choose Chat or Console. Do not open index.html directly: authentication and storage require the server.
-
-Python-only alternative: `python -m uvicorn mercury.main:app --host 127.0.0.1 --port 5173`. API docs: http://localhost:5173/docs. The launcher also supports `MERCURY_PYTHON` to select a particular Python executable.
-
-Mem0 semantic memory uses local Ollama, `bge-m3:latest` (1024 dimensions), Qdrant embedded local storage and SQLite. Start Ollama and install the configured models before using semantic recall. On this computer the models are already installed. `MERCURY_MEMORY_BACKEND=lexical` disables the vector adapter; the UI explicitly reports fallback or indexing status. See MEMORY.md. `MERCURY_MEMORY_EMBED_MODEL`, `MERCURY_MEMORY_EMBED_DIM`, `MERCURY_MEMORY_LLM_MODEL`, and `MERCURY_OLLAMA_URL` override local defaults.
-
-## Workflow
-
-1. Profile: record verified experience, education and skills.
-2. Resume Studio: build a master resume manually or generate it from the profile; tailor to a job, revise into another immutable version, and export text or print to PDF.
-3. Job Discovery: import real job descriptions/links, search saved jobs, and calculate transparent keyword overlap against a selected resume. A configured provider adds live discovery.
-4. Applications: associate an exact resume version with a job. Review the snapshot, download/print it, open the employer website, and confirm the submission afterward. No automatic external submission occurs.
-5. Interview Guides: derive preparation material from the actual application snapshot and job description, even if a revised resume is created later. Generated questions are not verified employer questions.
-6. Chat: saved conversation threads; the workflow agent proposes tools for tailoring, application drafts and interview guides when target records are unambiguous. Only a confirmed action executes a proposed tool.
-7. Career Workflow: run the career process one checkpoint at a time, resume a paused workflow, and inspect its status. The human submission checkpoint must be confirmed in Applications before the interview guide step unlocks.
-
-## Model API and optional live job provider
-
-Set these in the same terminal before starting the server (do not put keys in frontend files or commit them):
+默认连接本机 Ollama，模型为 `qwen3:8b`。启动 Mercury 前请确保 Ollama 已运行并已下载对应模型。可以通过 `MERCURY_LLM_MODEL` 选用其他本地模型，或通过下面的环境变量配置 Chat Completions 兼容端点。
 
 ```powershell
+$env:MERCURY_LLM_PROVIDER = 'compatible'
 $env:MERCURY_LLM_API_KEY = '<your API key>'
 $env:MERCURY_LLM_URL = 'https://api.openai.com/v1/chat/completions'
 $env:MERCURY_LLM_MODEL = 'gpt-4o-mini'
-$env:MERCURY_JOB_SEARCH_URL = '<your provider adapter endpoint>'
-$env:MERCURY_JOB_SEARCH_KEY = '<optional provider API key>'
-npm run dev
 ```
 
-The app defaults to local Ollama Qwen3 when no cloud API key is configured. For a cloud Chat Completions-compatible endpoint, setting an LLM key sends relevant user-entered resume/profile/JD/chat content to the configured service for requested generation. Set MERCURY_LLM_PROVIDER=template for deterministic templates. The job adapter receives `q` and `location` query parameters and expects an array or `{results:[...]}` with `title`, `company`, `location`, `description`, `url`. It does not scrape sites or invent jobs. Without it, only saved/imported jobs are searched. A real external ATS submission integration is not included.
+配置远程模型时，任务文本和工具结果会发送到该端点。仓库搜索遵循 Git 忽略规则，直接读取已知路径时请留意仓库中的敏感文件。
 
-## Architecture and data
-
-- `mercury/execution/`: settings, SQLite transactions, accounts and session hashes.
-- `mercury/tooling/`: typed career tool registry, model/job provider adapters, web and browser tools.
-- `mercury/context/`: bounded context windows, three-tier memory, Mem0 OSS, Qdrant and SQLite FTS5 hybrid retrieval.
-- `mercury/lifecycle/`: planning, approval, execution, verification, checkpoints and failure handling.
-- `mercury/observability/`: account-scoped run traces.
-- `mercury/verification/`: deterministic matching and provenance checks.
-- `mercury/governance/`: account scope, approval and input/URL/origin policy.
-- `mercury/api/app.py`: FastAPI HTTP adapter; `mercury/contracts.py`: shared Pydantic contracts; `mercury/main.py`: stable ASGI entry point.
-- `legacy/`: inactive historical code retained for reference; `npm run dev` launches FastAPI.
-- `frontend/platform.js` / `frontend/platform.css`: authenticated Chat and Console.
-- `frontend/cinema.js` / `frontend/assets/`: product animation and generated assets.
-- `data/mercury.sqlite3`: local persistent SQLite store, ignored by Git. Back up privately; contains sensitive resume and profile data. Existing v0.3 JSON, if present, is not modified or implicitly imported. Single-process local prototype, not a production hosted deployment. Deploying publicly requires HTTPS, production-grade identity and storage, stricter rate limiting and security review.
-
-## Test
+## 使用
 
 ```powershell
+npm run dev -- --workspace 'D:\path\to\repo'
+npm run dev -- --plan '分析这个仓库的测试组织，给出重构计划'
+npm run dev -- --sessions
+npm run dev -- --export-session latest
+npm run dev -- --resume latest '根据上次的分析复查 Git diff'
+.\.venv\Scripts\python.exe -m mercury --workspace 'D:\path\to\repo' '修复失败的单元测试'
+```
+
+省略任务会进入交互会话。输入 `/reset` 开始一个新会话，`/id` 查看当前会话 ID，`/tasks` 查看任务清单，`/quit` 退出。`--plan` 可检查文件和 Git diff、更新会话清单。恢复时沿用保存的模式，使用 `--act` 切换到编码模式。
+
+- **仓库约定**。根目录约定适用于整个工作区。通过 `--scope <目录>` 显式加载某个子树的约定，或者在路径类工具定位到文件后加载其祖先目录的约定。较近目录优先，同目录中 `AGENTS.md` 优先于 `CLAUDE.md`。首次写入涉及新约定时，Agent 会先收到约定，再提出编辑。约定与技能共享每次推理最多 1,800 个预算单位，默认按 UTF-8 字节保守计数，并按可用窗口进一步缩减。
+- **会话恢复**。对话与工具反馈保存在本地 `~/.mercury/sessions.db`。使用 `--resume <ID>` 或 `--resume latest` 恢复同一工作区的会话。用 `--no-save` 关闭该次写入，或用 `MERCURY_SESSION_DB` 指定数据库位置。数据库可能含有源码片段和命令输出。
+- **上下文压缩**。当前任务和近期交互优先进入模型上下文，结构化摘要按剩余预算保留历史目标与约束、路径、确认结果、退出码和待办。用 `--export-session <ID 或 latest>` 查看原始会话 JSON。
+- **中断恢复**。会话在发起工具请求、即将执行以及收到回执时保存检查点。恢复时区分仅提出请求、执行结果未知和已确认结果。执行结果未知的命令即使在允许列表里，重试也需重新确认。
+- **流式响应**。终端默认逐步显示模型正文，可用 `--stream` 或 `--no-stream` 调整。工具请求在接收完整后才会处理。交互会话中可按 Ctrl+C 中断生成，检查已有改动后继续。
+
+- **读代码**。文件列表用 `nextOffset` 翻页。搜索返回路径、行和列，下页使用 `nextCursor`。只读计划模式可查看已跟踪文件的暂存或未暂存 Git diff，下页使用 `nextOffset` 和 `snapshot`，并附带变更块行范围。
+- **改代码**。可以一次预览和确认最多八个现有文件的改动。编辑时可传入 `read_file` 返回的 `snapshot`，用于发现读取后发生的变化。批准后会重新核对文件内容和工作区路径。批量失败回执分别列出已恢复、需要复查和未写入的路径。
+- **验证**。根据用户确认的参数运行测试、构建或 Git 命令，返回退出状态和输出。命令以当前用户权限从工作目录启动。非交互会话默认拒绝需要即时确认的操作。
+
+可以通过 `--command-policy <路径>` 为本次启动的工作区应用一份可信的 JSON 命令策略。示例为 `{"allow":[["git","status","--short"]],"deny":[["git","push"]]}`。按完整参数数组匹配，拒绝规则优先，其余命令仍需确认。允许项可在非交互模式运行。
+
+可以用 `--worktree <新路径>` 从当前仓库的 `HEAD` 创建一个独立工作区，并在其中运行任务。它使用 detached HEAD，退出后保留。继续使用时传入 `--workspace <该路径>`。
+
+用 `npm start -- --list-skills` 列出工作区本地技能。发现目录为 `.mercury/skills/<名称>/SKILL.md` 和 `.claude/skills/<名称>/SKILL.md`，同名时 Mercury 目录优先。用 `--skill <名称或 SKILL.md 路径>` 为本次运行显式加载一份技能。工作区内的已选技能可分页读取自身 `references/` 下的 UTF-8 文本，工作区外的显式技能文件仅加载正文。操作权限由运行模式和命令策略决定。
+
+```powershell
+npm start -- --list-skills
+npm start -- --plan --scope src/api --skill review "审阅 API 改动"
+```
+
+### 本地 Hooks 和诊断
+
+用 `--hooks <JSON 路径>` 显式加载本次运行的可信钩子配置。用 `--audit-log <日志路径>` 追加 JSONL 诊断记录，两者也可独立使用。下面的配置会阻止新建文件。
+
+```json
+{"hooks":[{"id":"protect_create","event":"pre_tool","tool":"create_file","action":"deny"}]}
+```
+
+```powershell
+npm start -- --hooks .\hooks.json --audit-log .\events.jsonl --plan "检查当前仓库"
+Get-Content .\events.jsonl | ConvertFrom-Json | Where-Object { $_.event -eq 'tool_decision' }
+```
+
+- 可用事件包括 `session_start`、`pre_tool`、`post_tool` 和 `task_end`。同一事件的钩子按配置顺序运行，工具事件可用 `tool` 精确匹配。前置钩子在工具通过模式和审批检查后运行，第一个失败会阻止该次工具执行。后置钩子在工具回执已记录之后运行。
+- `action: "command"` 接受完整的 `argv` 和以秒为单位的 `timeout`，默认 5 秒。命令通过现有命令策略或用户确认授权。退出码 0 表示通过，前置命令的退出码 2 表示拒绝。前置超时或失败会阻止当前操作，会话仍可继续。计划模式跳过所有命令钩子。
+- 命令钩子从标准输入接收一条 JSON 元数据事件，输出丢弃。诊断记录包含阶段、工具、状态、原因、退出码和关联 ID，省略工具参数、源码、任务正文和模型密钥。命令获授权后以当前用户权限执行。取消处理中断的钩子会单独记账，任务取消后跳过结束钩子。
+
+### 本地 MCP（stdio）
+
+通过 `--mcp-config <JSON 路径>` 显式启用可信本地服务。服务以工作区为当前目录启动，使用当前用户权限。启动遵循命令策略中的显式拒绝，工具调用按完整参数确认。
+
+```json
+{"servers":{"docs":{"argv":["python","mcp_docs.py"],"timeout":5,"plan_tools":["lookup"]}}}
+```
+
+```powershell
+npm start -- --mcp-config .\mcp.json --plan "用文档服务查询 API 签名"
+```
+
+- 服务的 `lookup` 在 Mercury 中显示为 `mcp__docs__lookup`。不同服务可提供同名工具，同一服务的重复定义会导致该服务的发现失败。
+- 计划模式只启动设置了 `plan_tools` 的服务，且只允许调用列表内的工具。服务声明的 `readOnlyHint` 等属性不会授予权限。工具描述和返回内容是外部数据。
+- 第一版实现基于 `initialize` 的协议，支持协商 `2025-11-25`、`2025-06-18`、`2025-03-26` 和 `2024-11-05`。启动或协议失败只影响对应服务，调用超时或断开后同次运行不自动重试。退出时关闭 stdin 并回收直接子进程。工具目录、消息和模型输入均有大小上限。支持文本和结构化工具结果，图片等非文本载荷不进入模型上下文。 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) · [工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+
+### 子任务委派
+
+`--subtasks` 启用只读委派。主 Agent 可用 `start_subtask` 启动调查，使用 `subtask_output` 等待或读取结论，用 `stop_subtask` 取消。每个子任务有独立进程、上下文和步数预算，只提供文件列表、搜索、读取和 Git diff，返回简短结论与实际工具定位的文件行号。
+
+```powershell
+npm start -- --subtasks --plan "委派一个只读子任务定位相关测试"
+npm start -- --write-subtasks --act "在独立工作区委派修改、验证并给我审阅 diff"
+```
+
+`--write-subtasks` 在编码模式下提供以下工作流：
+
+1. `start_write_subtask` 经确认后，从主工作区的 Git `HEAD` 创建 detached worktree。起始工作区基于已提交内容，子任务仅有工作区文本编辑工具。
+2. `test_subtask` 通过既有命令策略或确认，在隔离 worktree 中运行精确的测试参数。结果关联测试时的补丁快照。如果测试本身改变了补丁，结果不再关联该快照。
+3. `review_subtask` 分页返回 diff 和匹配的测试结果。`apply_subtask` 用审阅过的快照请求再次确认。批准后重新核对补丁，交给 Git 检查冲突并应用至主工作区。
+
+子任务 ID 只在本次 CLI 运行有效，退出会停止仍在运行的任务。可写 worktree 保留供人工检查。接纳流程支持不超过 128 KiB 的普通 UTF-8 文本补丁。Git worktree 隔离文件版本，已授权的测试命令仍以当前用户权限运行。
+
+## 结构
+
+- [终端入口](mercury/__main__.py) 负责交互、参数和确认。
+- [模型循环](mercury/lifecycle/coding.py) 逐步调用工具，把结果反馈给模型并限制上下文与步数。
+- [工作区工具](mercury/tooling/workspace.py) 管理文件访问、改动预览和命令执行。
+- [工具注册与调度](mercury/tooling/registry.py) 统一校验参数、检查模式与权限，并为工具反馈记录可区分的 `outcome`。
+- [模型适配器](mercury/tooling/model.py) 共享 Ollama 与 Chat Completions 配置。
+- [会话存储](mercury/lifecycle/session.py) 按工作区管理本地对话。
+
+## 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 npm run check
 npm test
 ```
-
-Tests cover product scroll behavior, account isolation, resume lineage, matching, confirmed application records, immutable resume snapshots, guide generation, agent tool approval, and persistence across restarts.
-
-## Harness roadmap
-
-See [HARNESS.md](docs/HARNESS.md) for the seven-layer requirements, implementation status and next phases.
-See [MEMORY.md](docs/MEMORY.md) for database selection, three-tier architecture, compression and provenance design.
-See [TOOLS.md](docs/TOOLS.md) for MCP-inspired tool discovery, web search, offline browser form previews, permissions, and setup.
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and development conventions.
-See [PLANNING.md](docs/PLANNING.md) for ReWOO evidence dependencies and LATS-inspired reflection.
-See [HOOKS.md](docs/HOOKS.md) for lifecycle enforcement, hook registration and audit.
-See [REFLECTION_MEMORY.md](docs/REFLECTION_MEMORY.md) for the reflection-to-memory learning loop.
-See [EXECUTION_SANDBOX.md](docs/EXECUTION_SANDBOX.md) for sandbox profiles, scoped permissions and execution boundaries.
-See [SKILLS.md](docs/SKILLS.md) for skill discovery, packaging, composition and permissions.
-See [CONTEXT_COMPACTION.md](docs/CONTEXT_COMPACTION.md) for token budgets and evidence-preserving compression.
-See [PROVIDERS.md](docs/PROVIDERS.md) for real local database and Ollama/cloud model API setup.
-See [WEB_SEARCH.md](docs/WEB_SEARCH.md) for OpenAI live web research with citations, separate from private memory.

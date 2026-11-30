@@ -1,330 +1,249 @@
-"""Evidence-preserving context assembly and internal compaction meta-skill."""
+﻿"""Project a bounded model context from the original session transcript."""
 
-import copy
 import json
-from pathlib import Path
 
-from mercury.context.budget import TokenBudget
-from mercury.context.memory import encoded
-from mercury.execution.runtime import HarnessError, digest, now, uid
-from mercury.governance.hooks import Phase
-from mercury.context.window import history_content
-
-SKILL = Path(__file__).with_name("skills") / "context-compaction"
+from mercury.tooling.registry import ToolCall
 
 
-class ContextCompactor:
-    def __init__(self, store, settings, hooks=None, counter=None):
-        self.store = store
-        self.hooks = hooks
-        self.budget = TokenBudget(settings, counter=counter)
-        self.policy = json.loads((SKILL / "policy.json").read_text(encoding="utf-8"))
-        if not 0 < self.policy["target"] < self.policy["trigger"] < 1:
-            raise HarnessError("Invalid context compaction policy.", 503)
-        with store.connect() as db:
-            db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS context_snapshots (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
-                    thread_id TEXT NOT NULL, run_id TEXT NOT NULL, created_at TEXT NOT NULL,
-                    stats TEXT NOT NULL, checkpoint TEXT NOT NULL, sha256 TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS context_snapshots_scope ON context_snapshots(user_id,created_at);
-            """
+RECOVERY_GUIDANCE = (
+    "Resume from confirmed evidence. Recheck unknown or requested-only operations against "
+    "the workspace before retrying. A request is not execution evidence. Do not automatically "
+    "replay an operation. Past test results describe the workspace at that time."
+)
+MUTATING_TOOLS = {"create_file", "edit_file", "edit_files", "run_command"}
+
+
+def tool_evidence(messages):
+    """Read matching request/receipt pairs, including older receipts without an outcome."""
+    for index in range(1, len(messages), 2):
+        request, _ = ToolCall.parse(messages[index]["content"])
+        if request is None:
+            continue
+        receipt = {}
+        if index + 1 < len(messages) and messages[index + 1]["role"] == "user":
+            try:
+                candidate = json.loads(messages[index + 1]["content"])
+                if isinstance(candidate, dict) and candidate.get("toolResult") == request.tool:
+                    receipt = candidate
+            except ValueError:
+                pass
+        yield request, evidence_for(request, receipt)
+
+
+def evidence_for(request, receipt):
+    data = receipt.get("data", {})
+    if not isinstance(data, dict):
+        data = {}
+    outcome = receipt.get("outcome")
+    status = data.get("status")
+    item = {"tool": request.tool}
+    paths = [request.arguments.get("path")]
+    changes = request.arguments.get("changes")
+    if isinstance(changes, list):
+        paths.extend(change.get("path") for change in changes if isinstance(change, dict))
+    if isinstance(data.get("paths"), list) and status == "written":
+        paths = data["paths"]
+    paths = [path for path in paths if isinstance(path, str)]
+    if paths:
+        item["paths"] = paths
+    if request.tool == "run_command":
+        argv = request.arguments.get("argv")
+        if isinstance(argv, list):
+            item["command"] = [arg[:100] for arg in argv[:6] if isinstance(arg, str)]
+
+    if not receipt or outcome == "requested_only" or data.get("executionStarted") is False:
+        item["state"] = "requested_only"
+    elif (
+        outcome in ("cancelled", "outcome_unknown")
+        or status in ("interrupted", "timed_out")
+        or (request.tool in MUTATING_TOOLS and (outcome == "execution_error" or status == "error"))
+    ):
+        item["state"] = "outcome_unknown"
+    elif outcome not in (None, "completed") or status in ("denied", "error"):
+        item["state"] = "not_executed"
+    elif type(data.get("exitCode")) is int:
+        item["exitCode"] = data["exitCode"]
+        item["state"] = "confirmed_success" if data["exitCode"] == 0 else "confirmed_failure"
+    elif status == "written":
+        item["state"] = "confirmed_success"
+    elif request.tool in MUTATING_TOOLS and status != "unchanged":
+        item["state"] = "outcome_unknown"
+    else:
+        item["state"] = "confirmed_result"
+    if status is not None:
+        item["status"] = status
+    for key in ("restoredPaths", "reviewPaths"):
+        if data.get(key):
+            item[key] = data[key]
+    return item
+
+
+def pending_commands(history):
+    unknown = set()
+    for turn in history:
+        for request, item in tool_evidence(turn):
+            argv = request.arguments.get("argv")
+            if (
+                request.tool != "run_command"
+                or not isinstance(argv, list)
+                or not all(isinstance(arg, str) for arg in argv)
+            ):
+                continue
+            if item["state"] == "outcome_unknown":
+                unknown.add(tuple(argv))
+            elif item["state"] in ("confirmed_success", "confirmed_failure"):
+                unknown.discard(tuple(argv))
+    return unknown
+
+
+def fit_context(budget, system, history, current, suffix, tasks=()):
+    base = [*system, current[0], *suffix]
+    available = budget.limit - budget.count(base)
+    if available <= 0:
+        return base
+
+    size = sum(budget.message_cost(message) for turn in history for message in turn)
+    size += sum(budget.message_cost(message) for message in current[1:])
+    evidence = [
+        item
+        for turn in [*history, current]
+        for _, item in tool_evidence(turn)
+        if item["tool"] in MUTATING_TOOLS
+    ]
+    uncertain = [
+        item for item in evidence if item["state"] in ("requested_only", "outcome_unknown")
+    ]
+    compacting = size > available
+    summary_capacity = min(2600, available * (3 if len(current) == 1 else 2) // 4)
+    summary = build_summary(
+        budget,
+        summary_capacity,
+        history,
+        tasks,
+        evidence if compacting else uncertain,
+        compacting,
+    )
+    if not compacting and summary and size + budget.message_cost(summary) > available:
+        summary = build_summary(budget, summary_capacity, history, tasks, evidence, True)
+    remaining = available - (budget.message_cost(summary) if summary else 0)
+
+    # Preserve the latest active exchanges first, then whole completed turns.
+    active = []
+    for index in range(len(current) - 2, 0, -2):
+        group = current[index : index + 2]
+        cost = sum(budget.message_cost(message) for message in group)
+        if cost > remaining:
+            if not active:
+                shortened = shorten_exchange(budget, group, remaining)
+                if shortened:
+                    active = shortened
+                    remaining -= sum(budget.message_cost(message) for message in active)
+            break
+        active[0:0] = group
+        remaining -= cost
+    recent = []
+    for turn in reversed(history):
+        cost = sum(budget.message_cost(message) for message in turn)
+        if cost > remaining:
+            break
+        recent[0:0] = turn
+        remaining -= cost
+    return [*system, *([summary] if summary else []), *recent, current[0], *active, *suffix]
+
+
+def shorten_exchange(budget, group, capacity):
+    request, response = group
+    available = capacity - budget.message_cost(request)
+    if available <= 0:
+        return None
+    try:
+        payload = json.loads(response["content"])
+        tool = payload["toolResult"]
+        data = payload["data"]
+        metadata = {
+            key: data[key]
+            for key in (
+                "status",
+                "path",
+                "paths",
+                "exitCode",
+                "outcomeVerified",
+                "restoredPaths",
+                "reviewPaths",
+                "notWrittenPaths",
+                "failedPath",
             )
+            if key in data
+        }
+    except (ValueError, KeyError, TypeError):
+        return None
+    preview = response["content"][: min(available, 1200)]
+    while True:
+        clipped = {
+            "toolResult": tool,
+            "outcome": payload.get("outcome"),
+            "data": metadata,
+            "truncated": True,
+            "hint": "Request a smaller range for omitted output.",
+            "preview": preview,
+        }
+        projected = {**response, "content": json.dumps(clipped, ensure_ascii=False)}
+        if budget.message_cost(projected) <= available:
+            return [request, projected]
+        if not preview:
+            return None
+        preview = preview[: len(preview) // 2]
 
-    @staticmethod
-    def plan_checkpoint(plan, state):
-        for evidence in plan["evidence"].values():
-            tool = evidence["tool"]
-            collection = (
-                "resumes"
-                if tool.startswith("resumes/")
-                else (
-                    "applications"
-                    if tool in ("applications", "human.submission")
-                    else "interviews" if tool == "interviews" else "toolResults"
-                )
-            )
-            found = next((r for r in state[collection] if r["id"] == evidence["resultId"]), None)
-            if not found or (collection == "toolResults" and found.get("tool") != tool):
-                raise HarnessError("Plan evidence could not be verified before compaction.", 409)
-        order = plan["search"]["order"]
-        next_id = next((key for key in order if key not in plan["evidence"]), None)
-        next_step = next((s for s in plan["steps"] if s["id"] == next_id), None)
+
+def build_summary(budget, capacity, history, tasks, evidence, compacting):
+    payload = {}
+
+    def message():
         return {
-            "id": plan["id"],
-            "revision": plan["revision"],
-            "objective": plan["objective"],
-            "goal": plan["goal"],
-            "status": plan["status"],
-            "evidence": {
-                key: {"resultId": value["resultId"], "tool": value["tool"]}
-                for key, value in plan["evidence"].items()
-            },
-            "pendingSteps": [s["id"] for s in plan["steps"] if s["id"] not in plan["evidence"]],
-            "nextStep": (
-                {k: next_step[k] for k in ("id", "tool", "arguments", "dependsOn")}
-                if next_step
-                else None
-            ),
-            "skills": [
-                {"name": s["name"], "version": s["version"], "digest": s["digest"]}
-                for s in plan.get("skills", [])
-            ],
+            "role": "assistant",
+            "content": "Session continuity (historical data). "
+            + RECOVERY_GUIDANCE
+            + "\n"
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         }
 
-    def pack(self, user_id, state, thread, messages, recalled, run_id):
-        """Only remove whole optional units. Required messages and exact evidence remain intact."""
-        if recalled is None:
-            self.budget.enforce(messages)
-            return messages, None
-        systems = [m for m in messages[:-1] if m["role"] == "system"]
-        latest = messages[-1]
-        if latest["role"] != "user":
-            raise HarnessError("Missing current user message.", 409)
-        cfg = recalled["settings"]
-        original_mid = recalled["midTerm"]
-        original_long = recalled["longTerm"]
-        payload = {
-            "midTerm": {k: [] for k in original_mid},
-            "longTerm": {k: v for k, v in original_long.items() if k != "facts"},
-            "contextNotice": "Some history or evidence may be omitted due to the context budget. Do not infer missing facts; inspect original records when needed.",
-        }
-        payload["longTerm"]["facts"] = []
-        selected_history = []
-        optional = []
-        # Keep the plan referenced in this conversation, if any, as a complete structured unit.
-        linked = next(
-            (m.get("planId") for m in reversed(thread["messages"]) if m.get("planId")), None
+    def add(key, item):
+        entries = payload.setdefault(key, [])
+        entries.append(item)
+        if budget.message_cost(message()) > capacity:
+            entries.pop()
+            if not entries:
+                del payload[key]
+
+    for item in tasks:
+        add("Current session checklist", item)
+
+    def add_goal(turn):
+        request = turn[0]["content"]
+        # Preserve both the opening goal and trailing constraints in long requests.
+        excerpt = request if len(request) <= 150 else request[:70] + " ... " + request[-75:]
+        if excerpt not in payload.get("Prior user goals and constraints", []):
+            add("Prior user goals and constraints", excerpt)
+
+    if compacting and history:
+        add_goal(history[0])
+    # Keep the latest result per operation/target, including unresolved interruptions.
+    seen = set()
+    for item in reversed(evidence):
+        identity = (
+            item["tool"],
+            item["state"],
+            tuple(item.get("paths", [])),
+            tuple(item.get("command", [])),
         )
-        active = [
-            p for p in state.get("plans", []) if p["status"] not in ("completed", "cancelled")
-        ]
-        pinned = next((p for p in active if p["id"] == linked), None) if cfg["midEnabled"] else None
-        plans = {p["id"]: p for p in active}
-        if pinned:
-            payload["midTerm"]["plans"].append(self.plan_checkpoint(pinned, state))
-        for p in original_mid.get("plans", []):
-            if p["id"] in plans and (not pinned or p["id"] != pinned["id"]):
-                optional.append(("mid", "plans", self.plan_checkpoint(plans[p["id"]], state)))
-        # Identity, target and location are already source-verified by long_context.
-        for fact in original_long.get("facts", []):
-            if fact["kind"] == "profile" and fact["label"] in ("name", "target", "location"):
-                payload["longTerm"]["facts"].append(fact)
-        # Recent turns are copied intact by MemoryService. Never squeeze out a suffix.
-        recent_units = []
-        for index in reversed(range(len(recalled["shortTerm"]))):
-            m = recalled["shortTerm"][index]
-            ref = recalled.get("shortRefs", [{}] * len(recalled["shortTerm"]))[index]
-            source_index = ref.get("messageIndex", -1)
-            if not 0 <= source_index < len(thread["messages"]):
-                raise HarnessError("Conversation source reference missing.", 409)
-            source = thread["messages"][source_index]
-            if digest(encoded(source)) != ref["sha256"] or m != {
-                "role": source["role"],
-                "content": history_content(state, source),
-            }:
-                raise HarnessError("Conversation evidence failed integrity verification.", 409)
-            recent_units.append(("history", "", {"message": m, "ref": ref}))
-        fact_units = []
-        for fact in original_long.get("facts", []):
-            if fact not in payload["longTerm"]["facts"]:
-                fact_units.append(("long", "facts", fact))
-        # Interleave recent turns and relevant durable facts so one tier cannot consume
-        # the entire remaining context before the other tier gets considered.
-        for index in range(max(len(recent_units), len(fact_units))):
-            if index < len(recent_units):
-                optional.append(recent_units[index])
-            if index < len(fact_units):
-                optional.append(fact_units[index])
-        for group in ("workflows", "applications", "resumes", "jobs", "archive"):
-            optional.extend(("mid", group, item) for item in original_mid.get(group, []))
-
-        def render():
-            if "omittedChunks" in payload["longTerm"]:
-                payload["longTerm"]["omittedChunks"] = max(
-                    0, original_long["sourceChunks"] - len(payload["longTerm"]["facts"])
-                )
-            payload["historyWindow"] = {
-                "sourceMessages": len(thread["messages"]),
-                "includedMessages": len(selected_history),
-            }
-            return [
-                *systems,
-                {"role": "user", "content": encoded(payload)},
-                *[entry["message"] for entry in reversed(selected_history)],
-                latest,
-            ]
-
-        def target_list(kind, key):
-            if kind == "history":
-                return selected_history
-            return payload["midTerm"][key] if kind == "mid" else payload["longTerm"][key]
-
-        mandatory = self.budget.enforce(render())
-        for kind, key, value in optional:
-            target_list(kind, key).append(value)
-        before = self.budget.count(render())
-        for kind, key, value in reversed(optional):
-            target_list(kind, key).pop()
-        compacted = before > self.budget.limit * self.policy["trigger"]
-        skill_pin = None
-        target = (
-            self.budget.limit
-            if not compacted
-            else max(mandatory, int(self.budget.limit * self.policy["target"]))
-        )
-        if compacted:
-            # Internal meta-skill is activated only by the runtime, not by the model.
-            text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-            skill_pin = {
-                "name": "context-compaction",
-                "version": "1.0.0",
-                "digest": digest(text + encoded(self.policy)),
-            }
-            if self.hooks:
-                self.hooks.emit(
-                    user_id,
-                    Phase.PRE_COMPACT,
-                    "context.pack",
-                    run_id,
-                    retained=len(systems) + 1,
-                    requiredPreserved=True,
-                )
-        omitted = {"history": 0, "mid": 0, "long": 0}
-        for kind, key, value in optional:
-            destination = target_list(kind, key)
-            destination.append(copy.deepcopy(value))
-            if self.budget.count(render()) > target:
-                destination.pop()
-                omitted[kind] += 1
-        output = render()
-        after = self.budget.enforce(output)
-        # The model receives exact pending actions and evidence IDs; the original state remains authoritative.
-        checkpoint = {
-            "plans": payload["midTerm"]["plans"],
-            "factRefs": [
-                {k: f[k] for k in ("sourceId", "revision", "sha256", "start", "end", "sourceHash")}
-                for f in payload["longTerm"]["facts"]
-            ],
-            "historyRefs": [entry["ref"] for entry in reversed(selected_history)],
-            "archiveRefs": [
-                {
-                    k: e[k]
-                    for k in ("threadId", "messageIndex", "start", "end", "sha256", "sourceHash")
-                }
-                for e in payload["midTerm"].get("archive", [])
-            ],
-            "historyCount": len(selected_history),
-            "historyHash": digest(encoded(list(reversed(selected_history)))),
-            "originalThreadHash": digest(encoded(thread["messages"])),
-            "originalMessageCount": len(thread["messages"]),
-            "skill": skill_pin,
-        }
-        stats = {
-            "counter": self.budget.method,
-            "window": self.budget.window,
-            "inputLimit": self.budget.limit,
-            "outputReserve": self.budget.output,
-            "beforeTokens": before,
-            "afterTokens": after,
-            "compacted": compacted,
-            "omitted": omitted,
-            "mandatoryTokens": mandatory,
-            "historyOmittedTotal": len(thread["messages"]) - len(selected_history),
-            "reduction": round(max(0, before - after) / max(1, before), 4),
-        }
-        sid = uid()
-        body = encoded(checkpoint)
-        stats_body = encoded(stats)
-        with self.store.connect() as db:
-            db.execute(
-                "INSERT INTO context_snapshots VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    sid,
-                    user_id,
-                    thread["id"],
-                    run_id,
-                    now(),
-                    stats_body,
-                    body,
-                    digest(stats_body + "\n" + body),
-                ),
-            )
-            db.execute(
-                "DELETE FROM context_snapshots WHERE user_id=? AND id NOT IN (SELECT id FROM context_snapshots WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100)",
-                (user_id, user_id),
-            )
-        if compacted and self.hooks:
-            self.hooks.emit(user_id, Phase.POST_COMPACT, "context.pack", run_id)
-        return output, {"snapshotId": sid, **stats}
-
-    def inventory(self, user_id):
-        with self.store.connect() as db:
-            rows = db.execute(
-                "SELECT * FROM context_snapshots WHERE user_id=? ORDER BY created_at DESC LIMIT 30",
-                (user_id,),
-            ).fetchall()
-        return {
-            "counter": self.budget.method,
-            "window": self.budget.window,
-            "inputLimit": self.budget.limit,
-            "snapshots": [
-                {
-                    "id": r["id"],
-                    "threadId": r["thread_id"],
-                    "runId": r["run_id"],
-                    "at": r["created_at"],
-                    **json.loads(r["stats"]),
-                    "checkpoint": json.loads(r["checkpoint"]),
-                }
-                for r in rows
-                if digest(r["stats"] + "\n" + r["checkpoint"]) == r["sha256"]
-            ],
-        }
-
-    def evidence(self, user_id, result_id):
-        state = self.store.read(user_id)
-        for collection in ("toolResults", "resumes", "jobs", "applications", "interviews"):
-            item = next((r for r in state[collection] if r["id"] == result_id), None)
-            if item:
-                return {
-                    "collection": collection,
-                    "resultId": result_id,
-                    "data": item,
-                    "trust": (
-                        "untrusted_external"
-                        if item.get("tool") in ("web.search", "web.page.read")
-                        else "account_record"
-                    ),
-                }
-        raise HarnessError("Evidence record not found.", 404)
-
-    def history_source(self, user_id, snapshot_id, index):
-        with self.store.connect() as db:
-            row = db.execute(
-                "SELECT * FROM context_snapshots WHERE user_id=? AND id=?", (user_id, snapshot_id)
-            ).fetchone()
-        if not row:
-            raise HarnessError("Context snapshot not found.", 404)
-        if digest(row["stats"] + "\n" + row["checkpoint"]) != row["sha256"]:
-            raise HarnessError("Context snapshot integrity check failed.", 409)
-        checkpoint = json.loads(row["checkpoint"])
-        state = self.store.read(user_id)
-        thread = next((t for t in state["threads"] if t["id"] == row["thread_id"]), None)
-        count = checkpoint["originalMessageCount"]
-        if (
-            not thread
-            or len(thread["messages"]) < count
-            or digest(encoded(thread["messages"][:count])) != checkpoint["originalThreadHash"]
-        ):
-            raise HarnessError("Original conversation snapshot changed.", 409)
-        if not 0 <= index < count:
-            raise HarnessError("History source not found.", 404)
-        return {
-            "threadId": thread["id"],
-            "messageIndex": index,
-            "message": thread["messages"][index],
-            "trust": "historical_unverified",
-        }
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if item["state"] in ("outcome_unknown", "requested_only"):
+            add("Recheck before retry", item)
+        elif compacting:
+            add("Tool evidence", item)
+    if compacting:
+        for turn in reversed(history[-2:]):
+            add_goal(turn)
+    return message() if payload else None

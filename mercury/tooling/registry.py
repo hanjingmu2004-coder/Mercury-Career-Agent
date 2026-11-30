@@ -1,415 +1,255 @@
-"""MCP-inspired tool discovery and approval gateway for the authenticated FastAPI app.
+"""Typed workspace tool registration, authorization, and execution."""
 
-This is an internal HTTP API inspired by MCP tools/list and tools/call, not a
-standards-compliant MCP transport server. An MCP transport can wrap this hub later.
-"""
-
-from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
-from typing import Callable
-from pydantic import BaseModel, Field, ValidationError
-from mercury.execution.runtime import HarnessError, now, uid, digest
-from mercury.governance.policy import record, require_approval
-from mercury.verification.checks import match
-from mercury.tooling.web import WebTools, public_job_url
-from mercury.tooling.career import Tool
-from mercury import contracts as S
-from mercury.governance.hooks import Phase
-from mercury.execution.sandbox import isolated_match
+from dataclasses import dataclass, field
 import json
+from subprocess import SubprocessError
+from typing import Callable, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 
-class Empty(S.Input):
-    pass
-
-
-class Receipt(BaseModel):
-    id: str
+class ToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     tool: str
-    data: dict
-    createdAt: str
+    arguments: dict
+
+    @classmethod
+    def parse(cls, response):
+        candidate = response.strip()
+        if candidate.startswith(("\x60\x60\x60json", "\x60\x60\x60")) and candidate.endswith(
+            "\x60\x60\x60"
+        ):
+            _, _, candidate = candidate.partition("\n")
+            candidate = candidate[:-3].strip()
+        try:
+            return cls.model_validate_json(candidate), None
+        except ValidationError:
+            if candidate.startswith("{") and any(
+                key in candidate for key in ('"tool"', '"arguments"')
+            ):
+                return None, ToolResult.error(
+                    "<request>",
+                    "invalid_request",
+                    'Expected one complete {"tool": ..., "arguments": {...}} object.',
+                )
+            return None, None
 
 
-class SearchOutput(BaseModel):
-    query: str
-    results: list[dict]
-    provider: str
-    retrievedAt: str
-    untrusted: bool
-    answer: str = ""
-    citations: list[dict] = Field(default_factory=list)
-
-
-class PageOutput(BaseModel):
-    url: str
-    title: str
-    text: str
-    retrievedAt: str
-    untrusted: bool
-
-
-class FillOutput(BaseModel):
-    draftId: str
-    url: str
-    filled: list[str]
-    unresolved: list[str]
-    externalSubmitted: bool = Field(False)
-    mode: str
+ToolStatus = Literal[
+    "completed",
+    "invalid_request",
+    "unknown_tool",
+    "invalid_arguments",
+    "mode_blocked",
+    "policy_denied",
+    "approval_denied",
+    "hook_blocked",
+    "scope_required",
+    "execution_error",
+    "cancelled",
+]
 
 
 @dataclass(frozen=True)
-class Spec:
+class ToolResult:
     name: str
-    title: str
-    description: str
-    category: str
-    read_only: bool
-    external: bool = False
-    output: type = Receipt
+    status: ToolStatus
+    data: dict
+
+    @classmethod
+    def error(cls, name, status, message):
+        return cls(name, status, {"status": "error", "message": message[:600]})
+
+    def payload(self):
+        return {"toolResult": self.name, "outcome": self.status, "data": self.data}
 
 
-class ToolHub:
-    def __init__(self, store, settings, tools, memory, web=None):
-        self.store = store
-        self.settings = settings
-        self.tools = tools
-        self.memory = memory
-        self.web = web or WebTools(store, settings)
-        self.specs = {}
-        self.hooks = None
-        self.sandbox = None
-        for name, title, description in [
-            ("resumes/generate", "Generate master resume", "Build resume from verified profile."),
-            ("resumes/tailor", "Tailor resume", "Create a job-specific immutable resume version."),
-            (
-                "applications",
-                "Create application draft",
-                "Associate job and exact resume snapshot.",
-            ),
-            (
-                "interviews",
-                "Generate interview guide",
-                "Prepare based on application resume snapshot.",
-            ),
-        ]:
-            self.specs[name] = Spec(name, title, description, "career", False)
+class ToolExecutionError(OSError):
+    def __init__(self, message, data):
+        super().__init__(message)
+        self.data = {**data, "message": message}
 
-        def register(
-            name,
-            title,
-            description,
-            category,
-            schema,
-            handler,
-            read_only=True,
-            external=False,
-            output=None,
-        ):
-            self.specs[name] = Spec(
-                name, title, description, category, read_only, external, output or Receipt
+
+@dataclass(frozen=True)
+class PreparedAction:
+    run: Callable[[], dict]
+    permission: Literal["confirm", "allow", "deny"] = "confirm"
+    preview: str | None = None
+    denied_data: dict = field(default_factory=lambda: {"status": "denied"})
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    schema: type[BaseModel] | dict
+    handler: Callable[..., dict | PreparedAction]
+    plan_allowed: bool = False
+    prepare_action: bool = False
+    validate: Callable[[dict], None] | None = None
+
+
+def prompt_schema(value):
+    if isinstance(value, list):
+        return [prompt_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            {name: prompt_schema(schema) for name, schema in item.items()}
+            if key in ("properties", "$defs")
+            else prompt_schema(item)
+        )
+        for key, item in value.items()
+        if key not in ("title", "additionalProperties") and not (key == "default" and item is None)
+    }
+
+
+class ToolRegistry:
+    def __init__(self, specs: dict[str, ToolSpec], approve: Callable[[str], bool]):
+        self.specs = specs
+        self.approve = approve
+
+    def catalog(self, plan_only=False, external_budget=None):
+        catalog = {}
+        for name, spec in self.specs.items():
+            if plan_only and not spec.plan_allowed:
+                continue
+            fields = (
+                spec.schema
+                if isinstance(spec.schema, dict)
+                else prompt_schema(spec.schema.model_json_schema())
             )
-
-            def execute(user_id, args):
-                data = handler(user_id, args)
-                if output:
-                    data = output.model_validate(data).model_dump()
-                if not isinstance(data, dict):
-                    raise HarnessError("Tool output is not structured.", 502)
-                item = {"id": uid(), "tool": name, "data": data, "createdAt": now()}
-                Receipt.model_validate(item)
-                return self.store.mutate(
-                    user_id, lambda s: (s["toolResults"].append(item), item)[1]
+            entry = {"description": spec.handler.__doc__, "input": fields}
+            if isinstance(spec.schema, dict) and external_budget is not None:
+                size = len(
+                    json.dumps({name: entry}, ensure_ascii=False, separators=(",", ":")).encode(
+                        "utf-8"
+                    )
                 )
+                if size > external_budget:
+                    continue
+                external_budget -= size
+            catalog[name] = entry
+        return catalog
 
-            tools.registry[name] = Tool(name, schema, execute, True)
-
-        register(
-            "web.search",
-            "Internet search",
-            "Search public current information with sources. Only the explicitly approved query is sent outside the machine.",
-            "web",
-            S.WebSearch,
-            self.web.search,
-            external=True,
-            output=SearchOutput,
-        )
-        register(
-            "web.page.read",
-            "Read recruitment page",
-            "Read bounded plain text from explicitly approved HTTPS recruitment hosts; no redirects.",
-            "web",
-            S.PageRead,
-            self.web.read,
-            external=True,
-            output=PageOutput,
-        )
-        register(
-            "web.form.prepare",
-            "Prepare application form",
-            "Create an editable local field draft tied to an immutable resume snapshot.",
-            "browser",
-            S.FormPrepare,
-            self.web.prepare,
-            read_only=False,
-        )
-        register(
-            "web.form.fill",
-            "Fill browser preview",
-            "Open isolated, visible static form, enter approved contact fields offline; never submit, upload, or sign in.",
-            "browser",
-            S.FormFill,
-            self.web.fill,
-            read_only=False,
-            external=True,
-            output=FillOutput,
-        )
-        register(
-            "jobs.search",
-            "Search jobs",
-            "Search saved jobs and configured job provider, rank against an optional resume.",
-            "career",
-            S.JobSearch,
-            lambda u, b: tools.search(u, b.q, b.location, b.resumeId),
-            external=bool(settings.job_url),
-        )
-        register(
-            "resumes.match",
-            "Match resume to job",
-            "Calculate transparent keyword overlap for selected records.",
-            "career",
-            S.ResumeMatch,
-            self._match,
-        )
-        register(
-            "memory.recall",
-            "Recall verified memory",
-            "Recall approved, source-verified career facts with Mem0/SQLite.",
-            "memory",
-            S.MemorySearch,
-            self._memory,
-        )
-        register(
-            "profile.read",
-            "Read career profile",
-            "Read current account profile; do not transmit externally.",
-            "data",
-            Empty,
-            lambda u, b: {"profile": store.read(u)["profile"]},
-        )
-        for name, collection in [
-            ("resumes.list", "resumes"),
-            ("jobs.list", "jobs"),
-            ("applications.list", "applications"),
-        ]:
-            register(
-                name,
-                "List " + collection,
-                "List account-scoped record metadata, not full documents.",
-                "data",
-                Empty,
-                lambda u, b, c=collection: {
-                    "items": [
-                        {
-                            k: v
-                            for k, v in r.items()
-                            if k not in ("content", "description", "resumeSnapshot")
-                        }
-                        for r in store.read(u)[c][-50:]
-                    ]
-                },
-            )
-
-    def _match(self, u, b):
-        s = self.store.read(u)
-        r = record(s, "resumes", b.resumeId)
-        j = record(s, "jobs", b.jobId)
-        result = isolated_match(r["content"], j["description"] + " " + j["title"])
-        if result != match(r, j):
-            raise HarnessError("Isolated worker result failed verification.", 502)
-        return {"resumeId": r["id"], "jobId": j["id"], **result}
-
-    def _memory(self, u, b):
-        cfg = self.memory.settings(u)
-        return (
-            self.memory.long_context(u, b.query, cfg["longBudget"])
-            if cfg["longEnabled"]
-            else {"facts": [], "disabled": True}
-        )
-
-    def available(self, name):
-        if name == "web.search":
-            return self.settings.web_search_configured
-        if name == "web.form.fill":
-            return self.settings.browser_enabled
-        return True
-
-    def resolve(self, name):
-        return next((k for k in self.specs if k == name or k.replace("/", ".") == name), None)
-
-    def descriptors(self, user_id):
-        state = self.store.read(user_id)
-        out = []
-        for k, s in self.specs.items():
-            schema = self.tools.registry[k].schema.model_json_schema()
-            output = (
-                Receipt.model_json_schema()
-                if "." in k
-                else {
-                    "type": "object",
-                    "required": ["id"],
-                    "properties": {"id": {"type": "string"}},
-                }
-            )
-            if "." in k and s.output is not Receipt:
-                output["properties"]["data"] = s.output.model_json_schema()
-            out.append(
-                {
-                    "name": k.replace("/", "."),
-                    "internalName": k,
-                    "title": s.title,
-                    "description": s.description,
-                    "category": s.category,
-                    "inputSchema": schema,
-                    "outputSchema": output,
-                    "schema": schema,
-                    "annotations": {
-                        "readOnlyHint": s.read_only,
-                        "destructiveHint": False,
-                        "idempotentHint": False,
-                        "openWorldHint": s.external,
-                    },
-                    "approvalRequired": True,
-                    "executionProfile": self.sandbox.profile(k) if self.sandbox else None,
-                    "available": self.available(k),
-                    "enabled": state["toolPolicy"].get(k, True),
-                }
-            )
-        return out
-
-    @staticmethod
-    def check_budget(state):
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=1)
-        count = sum(
-            1
-            for run in state["runs"]
-            for event in run.get("events", [])
-            if event.get("type") == "tool.started" and datetime.fromisoformat(event["at"]) > cutoff
-        )
-        if count >= 15:
-            raise HarnessError("Tool execution budget exhausted. Wait one minute.", 429)
-
-    def check(self, user_id, name):
-        if name not in self.specs:
-            raise HarnessError("Tool not registered.", 404)
-        if not self.available(name):
-            raise HarnessError("Tool provider is not configured.", 503)
-        if not self.store.read(user_id)["toolPolicy"].get(name, True):
-            raise HarnessError("Tool disabled by account policy.", 403)
-
-    def policy(self, user_id, b):
-        name = self.resolve(b.name)
-        if not name:
-            raise HarnessError("Tool not registered.", 404)
-
-        def update(s):
-            s["toolPolicy"][name] = b.enabled
-            if not b.enabled:
-                for grant in s["executionGrants"]:
-                    if grant["status"] == "active" and any(
-                        item["tool"] == name for item in grant["scope"]
-                    ):
-                        grant["status"] = "revoked"
-            return {"name": name, "enabled": b.enabled}
-
-        result = self.store.mutate(user_id, update)
-        if self.hooks:
-            self.hooks.emit(user_id, Phase.POLICY_CHANGED, name)
-        return result
-
-    def prepare(self, user_id, b):
-        name = self.resolve(b.name)
-        if not name:
-            raise HarnessError("Tool not registered.", 404)
-        self.check(user_id, name)
-        tool = self.tools.registry[name]
+    def execute(
+        self,
+        request: ToolCall,
+        *,
+        plan_only=False,
+        on_tool=None,
+        on_execute=None,
+        require_confirmation=False,
+        raise_errors=False,
+        trace=None,
+        check_scope=None,
+    ):
+        name = request.tool
         try:
-            args = tool.schema.model_validate(b.arguments).model_dump()
-        except ValidationError:
-            raise HarnessError("Tool arguments do not conform to inputSchema.", 422)
-        if name == "web.page.read":
-            public_job_url(args["url"], self.settings.web_hosts)
-        if name == "web.form.fill":
-            draft = record(self.store.read(user_id), "formDrafts", args["draftId"])
-            public_job_url(draft["url"], self.settings.web_hosts)
-            preview = {
-                "destination": draft["url"],
-                "fields": draft["fields"],
-                "resumeId": draft["resumeId"],
-                "externalSubmitted": False,
-            }
-        else:
-            preview = args
-        token = {
-            "id": uid(),
-            "name": name,
-            "arguments": args,
-            "preview": preview,
-            "status": "pending",
-            "createdAt": now(),
-            "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
-        }
-        result = self.store.mutate(user_id, lambda s: (s["toolApprovals"].append(token), token)[1])
-        if self.hooks:
-            self.hooks.emit(user_id, Phase.APPROVAL_REQUESTED, name, token["id"])
-        return result
-
-    def call(self, user_id, b, harness):
-        require_approval(b.confirmed)
-        if self.hooks:
-            self.hooks.emit(
-                user_id, Phase.PERMISSION, "toolhub.call", b.approvalId, confirmed=b.confirmed
+            result = self.dispatch(
+                request,
+                plan_only,
+                on_tool,
+                on_execute,
+                require_confirmation,
+                raise_errors,
+                trace,
+                check_scope,
             )
-
-        def claim(s):
-            p = record(s, "toolApprovals", b.approvalId)
-            if p["status"] != "pending" or datetime.fromisoformat(p["expiresAt"]) <= datetime.now(
-                timezone.utc
-            ):
-                raise HarnessError("Approval is consumed or expired.", 409)
-            if not s["toolPolicy"].get(p["name"], True) or not self.available(p["name"]):
-                raise HarnessError("Tool disabled or unavailable.", 403)
-            cutoff = datetime.now(timezone.utc) - timedelta(minutes=1)
-            recent = [
-                x
-                for x in s["toolApprovals"]
-                if x.get("claimedAt") and datetime.fromisoformat(x["claimedAt"]) > cutoff
-            ]
-            if len(recent) >= 15:
-                raise HarnessError("Tool request budget exhausted. Wait one minute.", 429)
-            p["status"] = "running"
-            p["claimedAt"] = now()
-            return p
-
-        p = self.store.mutate(user_id, claim)
-        try:
-            args = self.tools.registry[p["name"]].schema.model_validate(p["arguments"])
-            result = harness.direct(user_id, p["name"], args)
-        except Exception as exc:
-            self.store.mutate(
-                user_id,
-                lambda s: record(s, "toolApprovals", b.approvalId).update(
-                    status="failed", errorType=type(exc).__name__
-                ),
-            )
+        except KeyboardInterrupt:
+            if trace is not None:
+                if not trace.allowed:
+                    trace.decision("cancelled", "interrupted_before_execution")
+                trace.result("cancelled")
             raise
-        self.store.mutate(
-            user_id,
-            lambda s: record(s, "toolApprovals", b.approvalId).update(
-                status="completed", resultId=result["id"]
-            ),
-        )
-        return {
-            "content": [{"type": "text", "text": "Tool completed; inspect structuredContent."}],
-            "structuredContent": result,
-            "isError": False,
-        }
+        if trace is not None:
+            if not trace.allowed and result.status != "hook_blocked":
+                trace.decision("denied", result.status)
+            trace.result(result.status, result.data.get("status"))
+        return result
+
+    def dispatch(
+        self,
+        request,
+        plan_only,
+        on_tool,
+        on_execute,
+        require_confirmation,
+        raise_errors,
+        trace,
+        check_scope,
+    ):
+        name = request.tool
+        spec = self.specs.get(name)
+        if spec is None:
+            if raise_errors:
+                raise ValueError("Unknown workspace tool.")
+            return ToolResult.error(name, "unknown_tool", "Unknown workspace tool.")
+        try:
+            if spec.validate is not None:
+                spec.validate(request.arguments)
+                args = request.arguments
+            else:
+                args = spec.schema.model_validate(request.arguments)
+        except ValidationError as exc:
+            if raise_errors:
+                raise
+            details = exc.errors(include_input=False, include_context=False, include_url=False)
+            return ToolResult.error(name, "invalid_arguments", json.dumps(details))
+        except ValueError as exc:
+            if raise_errors:
+                raise
+            return ToolResult.error(name, "invalid_arguments", str(exc))
+        if plan_only and not spec.plan_allowed:
+            return ToolResult.error(name, "mode_blocked", "Tool is unavailable in plan mode.")
+        if on_tool is not None:
+            on_tool(name)
+        try:
+            if check_scope is not None and (reason := check_scope(name, args)):
+                return ToolResult.error(name, "scope_required", reason)
+            prepared = (
+                spec.handler(args)
+                if spec.prepare_action
+                else PreparedAction(lambda: spec.handler(args), permission="allow")
+            )
+            if isinstance(prepared, PreparedAction):
+                if prepared.permission == "deny":
+                    return ToolResult(name, "policy_denied", prepared.denied_data)
+                must_confirm = prepared.permission == "confirm" or require_confirmation
+                if must_confirm:
+                    if not prepared.preview:
+                        raise ValueError("Tool approval requires a preview.")
+                    preview = prepared.preview
+                    if require_confirmation:
+                        preview = "Prior execution outcome is unknown. Confirm a retry.\n" + preview
+                    if not self.approve(preview):
+                        return ToolResult(name, "approval_denied", prepared.denied_data)
+                if trace is not None:
+                    if reason := trace.before():
+                        trace.decision("denied", "pre_tool_hook")
+                        return ToolResult(
+                            name, "hook_blocked", {**prepared.denied_data, "message": reason}
+                        )
+                    reason = (
+                        "user_confirmed"
+                        if must_confirm
+                        else (
+                            "command_allowlist" if name == "run_command" else "tool_allowed_in_mode"
+                        )
+                    )
+                    trace.decision("allowed", reason)
+                if spec.prepare_action and on_execute is not None:
+                    on_execute()
+                if trace is not None:
+                    trace.executed = True
+                prepared = prepared.run()
+            elif trace is not None:
+                trace.decision("allowed", "no_changes")
+            return ToolResult(name, "completed", prepared)
+        except ToolExecutionError as exc:
+            if raise_errors:
+                raise
+            return ToolResult(name, "execution_error", exc.data)
+        except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+            if raise_errors:
+                raise
+            return ToolResult.error(name, "execution_error", str(exc))

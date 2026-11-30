@@ -1,1 +1,1 @@
-"""Mercury FastAPI career harness."""
+"""Mercury Coding Agent."""

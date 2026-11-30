@@ -1,13 +1,11 @@
 {
-  "name": "mercury-career-agent",
+  "name": "mercury-coding-agent",
   "version": "0.13.0",
   "private": true,
   "scripts": {
-    "dev": "node scripts/run_fastapi.js",
-    "start": "node scripts/run_fastapi.js",
-    "check": "node --check frontend/cinema.js && node --check frontend/platform.js && node --check scripts/run_fastapi.js",
-    "test": "npm run test:frontend && npm run test:backend",
-    "test:frontend": "node tests/frontend/scroll.test.js",
-    "test:backend": "node scripts/run_fastapi.js --test"
+    "dev": "node scripts/mercury.js",
+    "start": "node scripts/mercury.js",
+    "check": "node --check scripts/mercury.js",
+    "test": "node scripts/mercury.js --test"
   }
 }

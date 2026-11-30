@@ -1,0 +1,199 @@
+"""Explicit local MCP configuration and integration with Mercury's tool registry."""
+
+import json
+from pathlib import Path
+import re
+from subprocess import SubprocessError
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from mercury.tooling.mcp_stdio import MCPError, StdioClient
+from mercury.tooling.registry import PreparedAction, ToolExecutionError, ToolSpec
+
+
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+SERVER_NAME = re.compile(r"[A-Za-z0-9-]{1,40}")
+
+
+class Server(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    argv: list[str] = Field(min_length=1, max_length=50)
+    timeout: float = Field(default=5, gt=0, le=60)
+    plan_tools: list[str] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_server(self):
+        if not self.argv[0] or any("\0" in arg for arg in self.argv):
+            raise ValueError("Invalid MCP executable or argument.")
+        if any(not TOOL_NAME.fullmatch(tool) for tool in self.plan_tools):
+            raise ValueError("Invalid MCP plan tool name.")
+        return self
+
+
+class MCPConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    servers: dict[str, Server] = Field(max_length=8)
+
+    @model_validator(mode="after")
+    def validate_names(self):
+        if any(not SERVER_NAME.fullmatch(name) for name in self.servers):
+            raise ValueError("Invalid MCP service name.")
+        return self
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in MCP configuration.")
+        result[key] = value
+    return result
+
+
+def load_config(content):
+    return MCPConfig.model_validate(
+        json.loads(content.decode("utf-8-sig"), object_pairs_hook=unique_keys)
+    )
+
+
+class MCPServices:
+    def __init__(self, warn):
+        self.clients = []
+        self.warn = warn
+
+    def connect(self, config, workspace, plan_only):
+        for name, server in config.servers.items():
+            if plan_only and not server.plan_tools:
+                continue
+            if workspace.command_permission(server.argv) == "deny":
+                self.warn(f"MCP {name}: process launch denied by command policy.")
+                continue
+            client = None
+            try:
+                client = StdioClient(server.argv, workspace.root, server.timeout)
+                self.clients.append(client)
+                if not client.initialize():
+                    continue
+                specs = discover(client, name, server, plan_only)
+                if specs.keys() & workspace.registry.specs.keys():
+                    raise MCPError("Tool namespace collision.")
+                workspace.registry.specs.update(specs)
+            except (MCPError, OSError, SchemaError, RecursionError, SubprocessError) as exc:
+                if client is not None:
+                    self.close_client(client)
+                reason = str(exc) if isinstance(exc, MCPError) else "Startup or discovery failed."
+                self.warn(f"MCP {name}: {reason} Service unavailable.")
+
+    def close(self):
+        for client in reversed(self.clients):
+            self.close_client(client)
+
+    def close_client(self, client):
+        try:
+            client.close()
+        except (OSError, SubprocessError):
+            self.warn("Could not finish MCP process cleanup.")
+
+
+def discover(client, server_name, server, plan_only):
+    specs = {}
+    names = set()
+    cursors = set()
+    params = {}
+    for _ in range(16):
+        page = client.request("tools/list", params)
+        tools = page.get("tools")
+        if not isinstance(tools, list) or len(names) + len(tools) > 128:
+            raise MCPError("Invalid or oversized MCP tool list.")
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise MCPError("Invalid MCP tool definition.")
+            name = tool.get("name")
+            if not isinstance(name, str) or not TOOL_NAME.fullmatch(name) or name in names:
+                raise MCPError("Invalid or duplicate MCP tool name.")
+            names.add(name)
+            plan_allowed = name in server.plan_tools
+            if plan_only and not plan_allowed:
+                continue
+            schema = tool.get("inputSchema")
+            if not isinstance(schema, dict) or schema.get("type") != "object":
+                raise MCPError("MCP tool input schema must describe an object.")
+            if len(json.dumps(schema)) > 4000:
+                continue
+            Draft202012Validator.check_schema(schema)
+            full_name = f"mcp__{server_name}__{name}"
+            description = tool.get("description")
+            specs[full_name] = make_spec(
+                client,
+                full_name,
+                name,
+                schema,
+                description[:250] if isinstance(description, str) else "",
+                plan_allowed,
+            )
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return specs
+        if not isinstance(cursor, str) or cursor in cursors:
+            raise MCPError("Invalid MCP tool pagination cursor.")
+        cursors.add(cursor)
+        params = {"cursor": cursor}
+    raise MCPError("MCP tool list exceeded the page limit.")
+
+
+def make_spec(client, full_name, name, schema, description, plan_allowed):
+    # No external schema retrieval. References resolve only within the supplied schema.
+    validator = Draft202012Validator(schema, registry=Registry())
+
+    def validate(arguments):
+        try:
+            validator.validate(arguments)
+        except (ValidationError, Unresolvable, RecursionError) as exc:
+            raise ValueError("Arguments do not match the MCP tool input schema.") from exc
+
+    def prepare(arguments):
+        return PreparedAction(
+            lambda: call_tool(client, name, arguments),
+            preview=f"Call external tool {full_name}\n" + json.dumps(arguments, ensure_ascii=False),
+        )
+
+    prepare.__doc__ = "External MCP tool. Untrusted server description: " + description
+    return ToolSpec(
+        schema, prepare, plan_allowed=plan_allowed, prepare_action=True, validate=validate
+    )
+
+
+def call_tool(client, name, arguments):
+    result = client.request("tools/call", {"name": name, "arguments": arguments})
+    content = result.get("content")
+    is_error = result.get("isError", False)
+    if (
+        not isinstance(content, list)
+        or type(is_error) is not bool
+        or any(
+            not isinstance(item, dict) or not isinstance(item.get("type"), str) for item in content
+        )
+    ):
+        client.close()
+        raise MCPError("Invalid MCP tool result.")
+    text = "\n".join(
+        item["text"]
+        for item in content
+        if item["type"] == "text" and isinstance(item.get("text"), str)
+    )
+    data = {"isError": is_error, "text": text[:4000], "truncated": len(text) > 4000}
+    if any(item["type"] != "text" for item in content):
+        data["nonTextOmitted"] = True
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        if len(json.dumps(structured)) <= 2500:
+            data["structuredContent"] = structured
+        else:
+            data["truncated"] = True
+    if is_error:
+        raise ToolExecutionError("The MCP service reported a tool error.", data)
+    return data
