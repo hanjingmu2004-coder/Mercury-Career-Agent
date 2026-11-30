@@ -20,27 +20,34 @@ class Settings:
     @property
     def model_configured(self):
         return self.llm_provider == "ollama" or (
-            self.llm_provider == "compatible" and bool(self.llm_key)
+            self.llm_provider in ("compatible", "deepseek") and bool(self.llm_key)
         )
 
     @classmethod
     def from_env(cls):
         key = os.getenv("MERCURY_LLM_API_KEY", "")
-        provider = os.getenv("MERCURY_LLM_PROVIDER", "compatible" if key else "ollama")
-        if provider not in ("ollama", "compatible"):
-            raise ValueError("MERCURY_LLM_PROVIDER must be ollama or compatible.")
+        provider = os.getenv("MERCURY_LLM_PROVIDER", "deepseek")
+        if provider not in ("ollama", "compatible", "deepseek"):
+            raise ValueError("MERCURY_LLM_PROVIDER must be deepseek, ollama, or compatible.")
         local = provider == "ollama"
+        deepseek = provider == "deepseek"
+        if deepseek:
+            key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        model = "qwen3:8b" if local else "deepseek-flash" if deepseek else cls.llm_model
         return cls(
             llm_key=key,
             llm_provider=provider,
-            llm_url=os.getenv("MERCURY_LLM_URL", cls.llm_url),
-            llm_model=os.getenv("MERCURY_LLM_MODEL", "qwen3:8b" if local else cls.llm_model),
+            llm_url=(
+                "https://api.deepseek.com/chat/completions"
+                if deepseek else os.getenv("MERCURY_LLM_URL", cls.llm_url)
+            ),
+            llm_model=os.getenv("MERCURY_LLM_MODEL", model),
             context_window=int(
                 os.getenv("MERCURY_CONTEXT_WINDOW", 16384 if local else cls.context_window)
             ),
             output_tokens=int(os.getenv("MERCURY_OUTPUT_TOKENS", cls.output_tokens)),
             context_margin=int(os.getenv("MERCURY_CONTEXT_MARGIN", cls.context_margin)),
-            timeout=float(os.getenv("MERCURY_LLM_TIMEOUT", 120 if local else cls.timeout)),
+            timeout=float(os.getenv("MERCURY_LLM_TIMEOUT", 120 if local or deepseek else cls.timeout)),
             context_tokenizer_path=os.getenv("MERCURY_CONTEXT_TOKENIZER_PATH", ""),
             ollama_url=os.getenv("MERCURY_OLLAMA_URL", cls.ollama_url),
         )

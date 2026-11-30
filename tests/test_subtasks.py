@@ -1,10 +1,12 @@
 import json
+import os
 import time
 
 import pytest
 
 from mercury.execution.config import Settings
-from mercury.lifecycle.subtasks import (
+from mercury.services.sessions.store import Sessions
+from mercury.tasks.manager import (
     StartTask,
     Subtasks,
     TaskId,
@@ -12,8 +14,8 @@ from mercury.lifecycle.subtasks import (
     run_agent,
     run_readonly,
 )
-from mercury.tooling.model import ModelAdapter
-from mercury.tooling.workspace import Workspace
+from mercury.services.models.adapter import ModelAdapter
+from mercury.tools.workspace import Workspace
 
 
 def slow():
@@ -122,8 +124,8 @@ def test_writable_worktree_review_test_and_separate_apply_approval(tmp_path, mon
     )
     folder = tmp_path / "isolated"
     folder.mkdir()
-    monkeypatch.setattr("mercury.lifecycle.subtasks.tempfile.mkdtemp", lambda **kw: str(folder))
-    monkeypatch.setattr("mercury.lifecycle.subtasks.run_agent", write_fixture)
+    monkeypatch.setattr("mercury.tasks.manager.tempfile.mkdtemp", lambda **kw: str(folder))
+    monkeypatch.setattr("mercury.tasks.manager.run_agent", write_fixture)
     approvals = []
     choices = iter([True, True, False, True, True])
     workspace = Workspace(root, lambda preview: approvals.append(preview) or next(choices))
@@ -147,6 +149,41 @@ def test_writable_worktree_review_test_and_separate_apply_approval(tmp_path, mon
         apply = {"taskId": task_id, "snapshot": review["snapshot"]}
         assert workspace.call("apply_subtask", apply)["status"] == "denied"
         assert (root / "app.py").read_bytes() == b"value = 1\n"
+        tasks.close()
+        database = tmp_path / "sessions.db"
+        store = Sessions(database, root.resolve())
+        session_id, revision = store.save(None, 0, [])
+        store.update_subtasks(session_id, revision, tasks.snapshot())
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mercury",
+                "--workspace",
+                str(root),
+                "--write-subtasks",
+                "--resume",
+                session_id,
+            ],
+            input="/subtasks\n/quit\n",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env={
+                **os.environ,
+                "MERCURY_SESSION_DB": str(database),
+                "MERCURY_LLM_PROVIDER": "ollama",
+            },
+        )
+        assert cli.returncode == 0, cli.stderr
+        assert task_id in cli.stdout and "completed" in cli.stdout
+        tasks = Subtasks(workspace, Settings())
+        tasks.register(writable=True)
+        tasks.restore(store.load(session_id, include_subtasks=True)[5])
+        with pytest.raises(ValueError, match="Review the patch"):
+            workspace.call("apply_subtask", apply)
+        restored = workspace.call("review_subtask", {"taskId": task_id})
+        assert restored == review
         (target / "app.py").write_bytes(b"value = 3\n")
         with pytest.raises(ValueError, match="Review the new patch"):
             workspace.call("apply_subtask", apply)
@@ -157,3 +194,17 @@ def test_writable_worktree_review_test_and_separate_apply_approval(tmp_path, mon
         assert all("+value = 2" in preview for preview in approvals[2:])
     finally:
         tasks.close()
+
+
+def test_shutdown_and_recovery_mark_running_subtasks_interrupted(tmp_path):
+    workspace = Workspace(tmp_path, lambda _: False)
+    tasks = Subtasks(workspace, Settings())
+    task_id = tasks.launch(slow, ())["taskId"]
+    checkpoint = tasks.snapshot()
+    assert checkpoint[0]["result"]["status"] == "running"
+    tasks.close()
+    assert not tasks.get(task_id).process.is_alive()
+    assert tasks.snapshot()[0]["result"]["status"] == "interrupted"
+    fresh = Subtasks(workspace, Settings())
+    fresh.restore(checkpoint)
+    assert fresh.output(TaskOutput(taskId=task_id))["status"] == "interrupted"

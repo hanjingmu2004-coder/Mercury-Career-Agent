@@ -8,10 +8,10 @@ from unittest.mock import Mock
 
 import pytest
 
-import mercury.__main__ as cli
-from mercury.tooling.model import ModelAdapter
-from mercury.tooling.registry import ToolCall
-from mercury.tooling.workspace import Workspace
+import mercury.cli.main as cli
+from mercury.services.models.adapter import ModelAdapter
+from mercury.tools.contracts import ToolCall
+from mercury.tools.workspace import Workspace
 
 
 def git(path, *args):
@@ -22,6 +22,15 @@ def git(path, *args):
 def repository(tmp_path):
     git(tmp_path, "init", "--quiet")
     return tmp_path
+
+
+def test_list_files_explains_empty_comma_glob(repository):
+    (repository / "README.md").write_text("Mercury", encoding="utf-8")
+    workspace = Workspace(repository, lambda _: False)
+    empty = workspace.call("list_files", {"pattern": "README.md,package.json,scripts/*"})
+    assert empty["paths"] == []
+    assert "Commas are literal" in empty["hint"]
+    assert workspace.call("read_file", {"path": "README.md"})["lines"] == ["Mercury"]
 
 
 def test_search_paginates_with_stable_paths_and_line_columns(repository):

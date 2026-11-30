@@ -6,13 +6,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from mercury.__main__ import main
+from mercury.cli.main import main
 from mercury.context.budget import TokenBudget
 from mercury.context.instructions import InstructionScope
 from mercury.execution.config import Settings
-from mercury.lifecycle.coding import CodingAgent
+from mercury.query.engine import CodingAgent
 from mercury.skills.registry import discover_skills, select_skill
-from mercury.tooling.workspace import Workspace
+from mercury.tools.workspace import Workspace
 
 
 def write(path, content):
@@ -135,3 +135,55 @@ def test_scope_and_skill_share_budget_and_external_skill_cannot_add_resources(tm
     assert budget.count(messages) - 8 <= 650
     assert any("目录规范" in message["content"] for message in messages)
     assert any("Skill instructions." in message["content"] for message in messages)
+
+
+def test_interactive_skill_switch_updates_resource_scope_and_status(tmp_path, monkeypatch, capsys):
+    from mercury.services.models.adapter import ModelAdapter
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    for name in ("alpha", "beta"):
+        directory = tmp_path / ".mercury" / "skills" / name
+        write(directory / "SKILL.md", f"Instruction for {name}")
+        write(directory / "references/page.md", f"Resource {name}")
+    monkeypatch.setenv("MERCURY_LLM_PROVIDER", "ollama")
+    inputs = iter(
+        [
+            "/skills",
+            "/skill alpha",
+            "/status",
+            "alpha task",
+            "/skill missing",
+            "/skill beta",
+            "beta task",
+            "/skill --clear",
+            "cleared task",
+            "/quit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    observed = []
+
+    def complete(self, messages):
+        last = messages[-1]["content"]
+        if last.endswith(" task"):
+            system = "\n".join(item["content"] for item in messages if item["role"] == "system")
+            if last.startswith("cleared"):
+                assert "read_skill_resource" not in messages[0]["content"]
+                assert "Instruction for beta" not in system
+            else:
+                assert f"Instruction for {last.split()[0]}" in system
+            return call("read_skill_resource", path="references/page.md")
+        observed.append(json.loads(last))
+        return "Done."
+
+    monkeypatch.setattr(ModelAdapter, "complete", complete)
+    assert main(["--workspace", str(tmp_path), "--plan", "--no-save", "--no-stream"]) == 0
+    assert [row["data"].get("lines") for row in observed[:2]] == [
+        ["Resource alpha"],
+        ["Resource beta"],
+    ]
+    assert observed[2]["outcome"] == "unknown_tool"
+    captured = capsys.readouterr()
+    assert "alpha\t.mercury/skills/alpha/SKILL.md" in captured.out
+    assert "Skill: alpha" in captured.out and "Input budget:" in captured.out
+    assert "Unknown local skill" in captured.err

@@ -8,9 +8,9 @@ import pytest
 
 from mercury.context.budget import TokenBudget
 from mercury.execution.config import Settings
-from mercury.governance.hooks import HookConfig, Lifecycle
-from mercury.lifecycle.coding import CodingAgent
-from mercury.tooling.workspace import CommandPolicy, Workspace
+from mercury.hooks.runtime import HookConfig, Lifecycle
+from mercury.query.engine import CodingAgent
+from mercury.tools.workspace import CommandPolicy, Workspace
 
 
 def call(name, **arguments):

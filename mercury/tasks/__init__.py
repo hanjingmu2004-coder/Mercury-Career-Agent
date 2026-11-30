@@ -1,0 +1,1 @@
+"""Delegated task lifecycle."""

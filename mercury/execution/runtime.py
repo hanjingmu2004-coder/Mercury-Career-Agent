@@ -10,3 +10,7 @@ class HarnessError(Exception):
 class IncompleteModelResponse(HarnessError):
     def __init__(self, message):
         super().__init__(message, 502)
+
+
+class ModelOutputLimit(IncompleteModelResponse):
+    """The provider ended generation at its output limit."""

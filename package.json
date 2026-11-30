@@ -5,7 +5,21 @@
   "scripts": {
     "dev": "node scripts/mercury.js",
     "start": "node scripts/mercury.js",
-    "check": "node --check scripts/mercury.js",
-    "test": "node scripts/mercury.js --test"
+    "build:ts": "tsc && node scripts/prepare-ts.js",
+    "start:ts": "node dist/entrypoints/cli.js",
+    "check": "node --check scripts/mercury.js && node --check frontend/cinema.js && tsc --noEmit",
+    "test:ts": "npm run build:ts && node --test dist/testing",
+    "test": "node scripts/mercury.js --test",
+    "test:frontend": "node tests/frontend/scroll.test.js"
+  },
+  "dependencies": {
+    "ink": "^5.2.1",
+    "react": "^18.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.130",
+    "@types/react": "^18.3.32",
+    "typescript": "^5.9.3"
   }
 }

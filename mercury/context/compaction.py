@@ -2,7 +2,7 @@
 
 import json
 
-from mercury.tooling.registry import ToolCall
+from mercury.tools.contracts import ToolCall
 
 
 RECOVERY_GUIDANCE = (

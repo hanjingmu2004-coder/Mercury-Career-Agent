@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from mercury.tooling.workspace import Workspace
+from mercury.tools.workspace import Workspace
 
 
 SKILL_ROOTS = (".mercury/skills", ".claude/skills")
@@ -62,7 +62,14 @@ def select_skill(workspace, selection):
         entry = path.resolve(strict=True)
         skill = Skill(entry.parent.name, entry, workspace.root)
     else:
-        skill = discover_skills(workspace).get(selection)
-        if skill is None:
-            raise ValueError("Unknown local skill. Use --list-skills to see available names.")
+        return select_named_skill(workspace, selection)
+    return replace(skill, text=skill.instructions())
+
+
+def select_named_skill(workspace, name):
+    skill = discover_skills(workspace).get(name)
+    if skill is None:
+        raise ValueError(
+            "Unknown local skill. Use /skills or --list-skills to see available names."
+        )
     return replace(skill, text=skill.instructions())

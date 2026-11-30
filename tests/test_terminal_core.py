@@ -5,13 +5,13 @@ import subprocess
 import httpx
 import pytest
 
-from mercury.__main__ import main
+from mercury.cli.main import main
 from mercury.context.budget import TokenBudget
 from mercury.context.compaction import fit_context, tool_evidence
 from mercury.execution.config import Settings
 from mercury.execution.runtime import HarnessError
-from mercury.lifecycle.session import Sessions
-from mercury.tooling.model import ModelAdapter
+from mercury.services.sessions.store import Sessions
+from mercury.services.models.adapter import ModelAdapter
 
 
 def test_session_resume_is_scoped_and_revisions_prevent_lost_updates(tmp_path):
@@ -198,3 +198,55 @@ def test_interrupted_stream_rejects_partial_model_output(monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=transport, **kw))
     with pytest.raises(HarnessError, match="ended before completion"):
         ModelAdapter(Settings(llm_key="test")).complete([], on_delta=lambda delta: None)
+
+
+def test_interactive_mode_switch_audits_decisions_and_persists_mode(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+    import mercury.cli.main as cli
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    monkeypatch.setenv("MERCURY_SESSION_DB", str(tmp_path / "sessions.db"))
+    monkeypatch.setenv("MERCURY_LLM_PROVIDER", "ollama")
+    audit = tmp_path / "audit.jsonl"
+    approvals = Mock(side_effect=[True, False, True])
+    monkeypatch.setattr(cli, "approve", approvals)
+    prompts = iter(
+        [
+            "/help",
+            "blocked",
+            "/mode act",
+            "denied",
+            "approved",
+            "/mode plan",
+            "/sessions",
+            "/resume latest",
+            "/mode",
+            "/quit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(prompts))
+
+    def complete(self, messages):
+        if messages[-1]["content"] in ("blocked", "denied", "approved"):
+            return json.dumps(
+                {"tool": "create_file", "arguments": {"path": "result.txt", "content": "approved"}}
+            )
+        return "Done."
+
+    monkeypatch.setattr(ModelAdapter, "complete", complete)
+    assert (
+        main(["--workspace", str(tmp_path), "--plan", "--audit-log", str(audit), "--no-stream"])
+        == 0
+    )
+    rows = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert [row["reason"] for row in rows if row["event"] == "tool_decision"] == [
+        "mode_blocked",
+        "approval_denied",
+        "user_confirmed",
+    ]
+    assert [row["mode"] for row in rows if row["event"] == "mode_change"] == ["act", "plan"]
+    assert approvals.call_count == 3
+    assert (tmp_path / "result.txt").read_text() == "approved"
+    assert Sessions(tmp_path / "sessions.db", tmp_path.resolve()).load("latest")[3] is True
+    output = capsys.readouterr().out
+    assert "/resume <ID|latest>" in output and "Mode: plan" in output and "Session:" in output

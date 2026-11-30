@@ -1,0 +1,43 @@
+/* Original pixel-art observation cockpit. Product only. */
+#flight-layer{position:absolute;inset:0;z-index:-1;overflow:hidden;pointer-events:none;isolation:isolate;will-change:opacity}
+#flight-layer #cockpit-hero{z-index:0;transform-origin:50% 50%;will-change:transform,opacity}
+#orbit-planet{position:absolute;left:50%;top:50%;width:max(8.48vw,15.12vh);aspect-ratio:1;image-rendering:pixelated;transform:translate(-50%,-50%);filter:brightness(1.55);z-index:2;will-change:transform,opacity}
+.flight-stars{position:absolute;inset:0;z-index:1;opacity:.4;background-image:radial-gradient(circle at 33% 47%,#ddd 0 1px,transparent 1.5px),radial-gradient(circle at 58% 32%,#bbb 0 1px,transparent 1.5px),radial-gradient(circle at 63% 61%,#aaa 0 1px,transparent 1.5px),radial-gradient(circle at 42% 27%,#777 0 1px,transparent 1.5px);animation:star-breathe 5s ease-in-out infinite alternate}
+#flight-explorer{position:absolute;left:24%;bottom:21%;width:clamp(50px,7.2vw,120px);height:auto;z-index:4;image-rendering:pixelated;filter:drop-shadow(4px 5px 0 #0008);animation:explorer-drift 6s ease-in-out infinite;opacity:1;pointer-events:none}
+@keyframes explorer-drift{0%,100%{transform:translateY(0) rotate(-5deg)}50%{transform:translateY(-10px) rotate(-2deg)}}
+@media(max-width:850px){#flight-explorer{left:15%;bottom:39%;width:60px}}@media(prefers-reduced-motion:reduce){#flight-explorer{animation:none!important}}
+#orbit-reticle{position:absolute;left:50%;top:50%;width:max(12vw,21vh);aspect-ratio:1;transform:translate(-50%,-50%);border:1px dashed #ffffff2c;border-radius:50%;z-index:3}
+#orbit-reticle span{position:absolute;width:13px;height:13px;border-color:#999;border-style:solid;border-width:0}#orbit-reticle span:nth-child(1){top:0;left:0;border-top-width:1px;border-left-width:1px}#orbit-reticle span:nth-child(2){top:0;right:0;border-top-width:1px;border-right-width:1px}#orbit-reticle span:nth-child(3){bottom:0;left:0;border-bottom-width:1px;border-left-width:1px}#orbit-reticle span:nth-child(4){bottom:0;right:0;border-bottom-width:1px;border-right-width:1px}
+#orbit-scan-beam{position:absolute;left:50%;top:50%;width:0;height:2px;transform:translateX(-50%);background:#e4e4e4;box-shadow:0 0 14px #ffffff77,0 0 30px #ffffff38;opacity:0;z-index:5;pointer-events:none;will-change:top,width,opacity}
+.flight-scanline{position:absolute;inset:0;z-index:4;background:repeating-linear-gradient(0deg,transparent 0 5px,#0002 5px 6px);opacity:.3;animation:scan-drift 9s linear infinite;pointer-events:none}
+.flight-hud{position:absolute;top:12%;left:50%;transform:translateX(-50%);display:flex;gap:18px;color:#9a9a9a;font:10px var(--pixel);white-space:nowrap;z-index:4}.flight-hud span:last-child{color:#aaa}.mission-kicker,.mission-tags{display:block;color:#999;font:clamp(9px,1vw,13px) var(--pixel);letter-spacing:1px;margin-bottom:15px}.mission-tags{margin-top:15px;margin-bottom:0;color:#777}
+@keyframes star-breathe{from{opacity:.2}to{opacity:.72}}@keyframes scan-drift{to{background-position:0 36px}}
+#cockpit-hero{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center;image-rendering:pixelated;pointer-events:none;z-index:-1;opacity:1;will-change:opacity;filter:brightness(1.55)}
+#scene .cockpit-opening{position:absolute;inset:0;width:100%;height:100%;max-width:none;text-align:left;pointer-events:none;transform:none}
+#scene .cockpit-opening:before{display:none}
+.cockpit-title,.cockpit-caption,.cockpit-cta{position:absolute;text-shadow:3px 3px #000,0 0 18px #000;pointer-events:none}
+.cockpit-title{top:16%;left:4.5%;max-width:55%}
+#scene .cockpit-title h1{font:clamp(35px,4vw,76px)/1.1 var(--pixel);letter-spacing:-1.5px;margin:0 0 10px}
+#scene .cockpit-title p{font:clamp(15px,2vw,32px)/1.4 var(--pixel);color:#eee;margin:0}
+.cockpit-caption{bottom:12%;left:5%;max-width:34%}
+#scene .cockpit-caption h2{font:clamp(18px,1.8vw,28px)/1.25 var(--pixel);margin:0 0 12px}
+#scene .cockpit-caption p{font:clamp(12px,1.05vw,19px)/1.5 var(--pixel);color:#a2a2a2;margin:0}
+.cockpit-cta{bottom:16%;right:5%;text-align:right;max-width:50%}
+.cockpit-cta a{display:inline-block;font:clamp(17px,2.5vw,42px)/1.2 var(--pixel);color:#f4f4f4;pointer-events:auto;margin-bottom:14px}
+.cockpit-cta a:hover{color:#fff;text-decoration:underline;text-underline-offset:8px}
+.cockpit-cta strong{display:block;font:clamp(25px,3.6vw,64px)/1.18 var(--pixel);font-weight:400;letter-spacing:-1px}
+@media(max-width:850px){#cockpit-hero{object-fit:cover;object-position:center}.cockpit-title{top:16%;left:6%;max-width:90%}.cockpit-caption{left:6%;bottom:13%;max-width:45%}.cockpit-cta{right:6%;bottom:24%;max-width:75%}.cockpit-cta strong{font-size:clamp(24px,5vw,42px)}}
+@media(max-width:480px){.cockpit-title{top:15%}.cockpit-caption{bottom:14%;max-width:85%}.cockpit-cta{bottom:31%;max-width:85%}.cockpit-cta a{font-size:19px}#scene .cockpit-title p{font-size:15px}#scene .cockpit-caption p{font-size:12px}}
+@media(max-width:850px){.flight-hud{top:9%;font-size:9px;gap:12px}}@media(prefers-reduced-motion:reduce){.flight-stars,.flight-scanline{animation:none!important}}
+
+#get-started {
+  width: min(calc(100% - 2rem), 48rem);
+  margin: 0 auto;
+  padding: 5rem 0;
+  scroll-margin-top: 5rem;
+}
+#get-started pre {
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  border: 1px solid #404040;
+}

@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mercury Coding Agent</title><link rel="stylesheet" href="mercury.css"><link rel="stylesheet" href="product-hero.css"></head><body>
+<header id="public-header"><a class="brand" href="#product"><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="15" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 12h23M5 17h31M5 22h31M9 27h22M14 32h12" stroke="currentColor" stroke-width="3"/><path d="M12 5 30 35" stroke="#000" stroke-width="4"/></svg>MERCURY <small>CODING AGENT</small></a><nav><a href="#get-started">Run Mercury &#8599;</a></nav></header>
+<main id="product"><div id="story"><div id="stage"><canvas id="art" aria-hidden="true"></canvas><div id="flight-layer" aria-hidden="true"><img id="cockpit-hero" src="assets/mercury-cockpit-frame.png" alt=""><div class="flight-stars"></div><img id="orbit-planet" src="assets/mercury-orbit.png" alt=""><div id="orbit-reticle"><span></span><span></span><span></span><span></span></div><img id="flight-explorer" src="assets/explorer.svg" alt=""><div id="orbit-scan-beam"></div><div class="flight-scanline"></div><div class="flight-hud"><span>MISSION 001 / MERCURY</span><span id="flight-status">● ORBITAL APPROACH</span></div></div><div id="scene"><article class="opening cockpit-opening"><div class="cockpit-title"><span class="mission-kicker">MISSION 001 / BEYOND THE FAMILIAR</span><h1>Mercury.AI</h1><p>A coding agent for your local Git workspace.</p></div><div class="cockpit-caption"><h2>Explorer’s log / Day 01</h2><p>Beyond the horizon, there is always<br>another world waiting to be discovered.</p><span class="mission-tags">ORBIT / DISCOVER / EVOLVE</span></div><div class="cockpit-cta"><a href="#get-started">Run Mercury &#8599;</a><strong>Find your own<br>frontier.</strong></div></article></div><div id="chapters"></div><button id="next">⌄<br>Scroll to Explore</button><small id="counter">01 / 13</small></div></div><section id="get-started" aria-labelledby="start-title">
+<h2 id="start-title">Run Mercury locally</h2>
+<p>From the Mercury repository, run these commands in PowerShell. Start Ollama with the <code>qwen3:8b</code> model available.</p>
+<pre><code>python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm start</code></pre>
+<p>For a read-only repository review, run <code>npm start -- --plan "Review this repository"</code>.</p>
+</section>
+<footer>MERCURY © 2026 <span>STAY CURIOUS. KEEP GROWING.</span><a href="#product">Back to top ↑</a></footer></main>
+<script src="assets/terrain-data.js"></script><script src="cinema.js"></script></body></html>

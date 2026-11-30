@@ -1,17 +1,19 @@
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
+from threading import Thread
 
 import httpx
 import pytest
 
 from mercury.context.budget import TokenBudget
 from mercury.execution.config import Settings
-from mercury.execution.runtime import IncompleteModelResponse
-from mercury.lifecycle.coding import CodingAgent
-from mercury.tooling.model import ModelAdapter
-from mercury.tooling.workspace import CommandPolicy, Workspace
+from mercury.execution.runtime import IncompleteModelResponse, ModelOutputLimit
+from mercury.query.engine import CodingAgent
+from mercury.services.models.adapter import ModelAdapter
+from mercury.tools.workspace import CommandPolicy, Workspace
 
 
 @pytest.fixture
@@ -37,6 +39,188 @@ class ScriptedModel:
 
 def tool(name, **arguments):
     return json.dumps({"tool": name, "arguments": arguments})
+
+
+def test_prose_before_tool_request_gets_repaired_before_dispatch(repo):
+    approvals = []
+    command = tool("run_command", argv=[sys.executable, "-c", "print('verified')"])
+    model = ScriptedModel("I will check the workspace.\n\n" + command, command, "Checked.")
+    workspace = Workspace(repo, lambda preview: approvals.append(preview) or True)
+    assert CodingAgent(model, workspace).run("Check workspace") == "Checked."
+    assert json.loads(model.requests[1][-1]["content"])["outcome"] == "invalid_request"
+    assert json.loads(model.requests[2][-1]["content"])["outcome"] == "completed"
+    assert len(approvals) == 1
+
+
+def test_html_preview_launches_only_approved_workspace_file(repo, monkeypatch):
+    from mercury.tools.contracts import ToolCall
+
+    path = repo / "game.html"
+    path.write_text("<!doctype html>", encoding="utf-8")
+    urls = []
+    monkeypatch.setattr("mercury.tools.workspace.webbrowser.open_new_tab", lambda url: urls.append(url) or True)
+    request = ToolCall(tool="open_html_preview", arguments={"path": "game.html"})
+    denied = Workspace(repo, lambda _: False)
+    assert denied.registry.execute(request).status == "approval_denied"
+    assert denied.registry.execute(request, plan_only=True).status == "mode_blocked"
+    assert not urls
+    allowed = Workspace(repo, lambda _: True)
+    model = ScriptedModel(tool("open_html_preview", path="game.html"), "Opened.")
+    assert CodingAgent(model, allowed).run("帮我本地跑起来") == "Opened."
+    assert "open_html_preview" in model.requests[0][0]["content"]
+    assert json.loads(model.requests[1][-1]["content"])["data"]["status"] == "opened"
+    assert urls == [path.as_uri()]
+
+
+def test_run_locally_does_not_finish_at_version_check(repo, monkeypatch):
+    path = repo / "app.html"
+    path.write_text("<!doctype html>", encoding="utf-8")
+    urls = []
+    monkeypatch.setattr("mercury.tools.workspace.webbrowser.open_new_tab", lambda url: urls.append(url) or True)
+    model = ScriptedModel(
+        tool("run_command", argv=[sys.executable, "--version"]),
+        "Python is available. All done.",
+        tool("open_html_preview", path="app.html"),
+        "Opened the app.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert agent.run("帮我本地跑起来") == "Opened the app."
+    assert any("No launch was confirmed" in message["content"] for message in model.requests[2])
+    assert urls == [path.as_uri()]
+
+
+def test_local_service_only_confirms_successful_loopback_route(repo):
+    class Server(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/ready" else 404)
+            self.end_headers()
+
+    workspace = Workspace(repo, lambda _: True)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+            result = workspace.call("check_local_service", {"port": port, "path": "/ready"})
+            assert result["status"] == "ready" and result["httpStatus"] == 200
+            with pytest.raises(OSError, match="success status"):
+                workspace.call("check_local_service", {"port": port, "path": "/missing"})
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("task", ["做一个贪吃蛇小游戏", "帮我生成一个俄罗斯方块小游戏"])
+def test_implementation_turn_continues_after_plan_only_answer(repo, task):
+    model = ScriptedModel(
+        "Here is the implementation plan.",
+        tool("create_file", path="snake.html", content="<!doctype html>"),
+        "File created.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert agent.run(task) == "File created."
+    assert (repo / "snake.html").is_file()
+    assert any("Continue now" in message["content"] for message in model.requests[1])
+    assert not any(message["content"] == "Here is the implementation plan." for message in model.requests[1])
+
+
+def test_implementation_waits_for_requested_verification_and_open_checklist(repo):
+    script = repo / "test_created.py"
+    script.write_text("from pathlib import Path\nassert Path('new.py').is_file()\n", encoding="utf-8")
+    model = ScriptedModel(
+        tool("update_tasks", tasks=[{"title": "Verify artifact", "status": "in_progress"}]),
+        tool("create_file", path="new.py", content="pass"),
+        "Finished writing.",
+        tool("run_command", argv=[sys.executable, str(script)]),
+        "Verified.",
+        tool("update_tasks", tasks=[{"title": "Verify artifact", "status": "done"}]),
+        "Implemented and verified.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert agent.run("Create a module and test it") == "Implemented and verified."
+    assert any("no successful tool receipt" in message["content"] for message in model.requests[3])
+    assert any("unfinished items" in message["content"] for message in model.requests[5])
+    assert not any("no successful tool receipt" in message["content"] for message in model.requests[5])
+
+
+def test_stalled_implementation_reports_incomplete_after_bounded_retries(repo):
+    model = ScriptedModel(*["Here is a plan."] * 3)
+    result = CodingAgent(model, Workspace(repo, lambda _: False)).run("Create a game")
+    assert result.startswith("Incomplete")
+    assert len(model.requests) == 3
+
+
+def test_output_limit_retries_with_small_edits_before_any_tool_executes(repo):
+    class LimitedModel(ScriptedModel):
+        def complete(self, messages):
+            if not self.requests:
+                self.requests.append(list(messages))
+                raise ModelOutputLimit("Truncated")
+            return super().complete(messages)
+
+    calls = []
+    model = LimitedModel(tool("create_file", path="small.html", content="<!doctype html>"), "Done.")
+    agent = CodingAgent(model, Workspace(repo, lambda _: True), on_tool=calls.append)
+    assert agent.run("Create a game") == "Done."
+    assert calls == ["create_file"]
+    assert any("successive small edit_file calls" in message["content"] for message in model.requests[1])
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_deepseek_dsml_is_hidden_and_requires_a_complete_request(repo, complete):
+    tag = "｜｜DSML｜｜"
+    response = (
+        f"Inspecting.\n<{tag} calls>\n<{tag} invoke name=\"list_files\">"
+        f"<{tag} parameter name=\"limit\" string=\"false\">1</{tag} parameter>"
+        f"</{tag} invoke>"
+    )
+    if complete:
+        response += f"</{tag} calls>"
+
+    class StreamingModel(ScriptedModel):
+        def complete(self, messages, on_delta=None):
+            reply = super().complete(messages)
+            for char in reply:
+                on_delta(char)
+            return reply
+
+    model = StreamingModel(response, "Done.")
+    calls, visible = [], []
+    agent = CodingAgent(model, Workspace(repo, lambda _: False), on_tool=calls.append)
+    assert agent.run("List files", on_text=visible.append) == "Done."
+    assert "DSML" not in "".join(visible)
+    assert calls == (["list_files"] if complete else [])
+    receipt = json.loads(model.requests[1][-1]["content"])
+    assert receipt["outcome"] == ("completed" if complete else "invalid_request")
+
+
+def test_deepseek_tool_calls_prefix_accepts_only_one_complete_json_request(repo):
+    wrapped = "<｜｜DSML｜｜tool_calls>\n" + tool("list_files", limit=1)
+    model = ScriptedModel(wrapped, "Read complete.")
+    calls = []
+    agent = CodingAgent(model, Workspace(repo, lambda _: False), on_tool=calls.append)
+    assert agent.run("List files") == "Read complete."
+    assert calls == ["list_files"]
+    assert "DSML" not in model.requests[1][-2]["content"]
+    assert CodingAgent(
+        ScriptedModel(wrapped + "\nextra text", "Rejected."),
+        Workspace(repo, lambda _: False), on_tool=lambda _: pytest.fail("Invalid request ran"),
+    ).run("List files") == "Rejected."
+
+
+def test_cancel_after_model_response_prevents_tool_dispatch_and_allows_follow_up(repo):
+    model = ScriptedModel(tool("create_file", path="cancelled.py", content="pass"), "Follow-up.")
+    agent = CodingAgent(model, Workspace(repo, lambda _: pytest.fail("Approval after cancellation")))
+
+    def cancel_after_response():
+        if model.requests:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        agent.run("Write a file", check_cancelled=cancel_after_response)
+    assert not (repo / "cancelled.py").exists()
+    assert agent.run("Use a different approach") == "Follow-up."
+    assert any("Turn cancelled" in message["content"] for message in model.requests[-1])
 
 
 def test_model_reads_edits_verifies_and_continues_conversation(repo):
@@ -91,6 +275,26 @@ def test_write_dispatch_uses_same_mode_and_approval_gate(repo, plan, approved, o
     assert receipt["outcome"] == outcome
     assert bool(approvals) is prompted
     assert (repo / "new.py").exists() is (outcome == "completed")
+
+
+@pytest.mark.parametrize(
+    "worktree,plan,path,outcome",
+    [
+        (True, False, "allowed.py", "completed"),
+        (True, False, "other.py", "approval_denied"),
+        (False, False, "allowed.py", "approval_denied"),
+        (True, True, "allowed.py", "mode_blocked"),
+    ],
+)
+def test_worktree_write_policy_is_path_and_mode_scoped(repo, worktree, plan, path, outcome):
+    workspace = Workspace(
+        repo, lambda _: False, CommandPolicy(allow_worktree_writes=["allowed.py"]),
+        new_worktree=worktree,
+    )
+    model = ScriptedModel(tool("create_file", path=path, content="pass"), "Done.")
+    CodingAgent(model, workspace, plan_only=plan).run("Create a file")
+    assert json.loads(model.requests[1][-1]["content"])["outcome"] == outcome
+    assert (repo / path).exists() is (outcome == "completed")
 
 
 @pytest.mark.parametrize(

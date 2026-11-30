@@ -1,0 +1,27 @@
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const page = fs.readFileSync('frontend/index.html', 'utf8');
+assert.match(page, /<title>Mercury Coding Agent<\/title>/);
+assert.match(page, /href="#get-started"/);
+assert.match(page, /id="get-started"[\s\S]*npm start/);
+assert.doesNotMatch(page, /id="(?:auth|platform)"|platform\.(?:js|css)|href="#(?:login|chat|jobs)"/);
+const listeners = {}, timers = new Map(); let id = 0, y = 0, requested = null, frame;
+const ctx = {createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData(){},fillText(){},fillRect(){},drawImage(){}};
+const canvas = {getContext:()=>ctx,clientWidth:1280,clientHeight:720};
+const elem=()=>({style:{},children:[],innerHTML:'',addEventListener(){}});
+const elements={'#art':canvas,'#flight-layer':elem(),'#cockpit-hero':elem(),'#orbit-planet':elem(),'#orbit-reticle':elem(),'#orbit-scan-beam':elem(),'#flight-status':elem(),'#story':{style:{},offsetHeight:6768,offsetTop:0,getBoundingClientRect:()=>({top:-y})},'#stage':{offsetHeight:720},'#product':{hidden:false},'#scene':elem(),'#chapters':elem(),'#next':elem(),'#counter':elem()};
+const sandbox={document:{querySelector:s=>elements[s],createElement:()=>({getContext:()=>ctx})},Image:class{},innerWidth:1280,innerHeight:720,performance:{now:()=>10},matchMedia:()=>({matches:false}),addEventListener:(n,f)=>listeners[n]=f,setTimeout:f=>{timers.set(++id,f);return id},clearTimeout:n=>timers.delete(n),requestAnimationFrame:f=>frame=f,window:{scrollTo:o=>{requested=o.top;y=o.top}}};
+sandbox.atob=s=>Buffer.from(s,'base64').toString('binary');
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../../frontend/assets/terrain-data.js'),'utf8'),sandbox);
+assert.equal(sandbox.MercuryTerrain.length,160000);
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../../frontend/cinema.js'),'utf8'),sandbox);
+const chapter=504;
+function scroll(to){y=to;listeners.scroll();for(const [key,fn] of [...timers]){timers.delete(key);fn()}}
+scroll(130);assert.equal(requested,chapter,'partial downward scrolling completes the next scene');
+scroll(chapter);requested=null;scroll(chapter-95);assert.equal(requested,0,'partial upward scrolling returns to previous scene');
+scroll(0);requested=null;scroll(2.4*chapter);assert.equal(requested,2*chapter,'larger scroll snaps to nearest scene');
+scroll(2*chapter);frame(100);assert.ok(elements['#scene'].style.opacity,'render frame updates scene');
+requested=null;scroll(6048+35);assert.equal(requested,null,'footer remains reachable');
+sandbox.window.mercuryCinema.reset();let prevented=false;const wheel=d=>listeners.wheel({deltaY:d,deltaX:0,deltaMode:0,preventDefault(){prevented=true}});wheel(120);assert.equal(requested,chapter);assert.equal(elements['#scene'].style.opacity,'1');assert.ok(prevented);frame(190);assert.ok(+elements['#scene'].style.opacity<1,'outgoing text fades');frame(720);assert.match(elements['#orbit-planet'].style.transform,/scale\(/);assert.equal(elements['#flight-layer'].style.visibility,'visible');frame(1250);assert.ok(parseFloat(elements['#orbit-scan-beam'].style.opacity)>0,'scan beam visible');assert.match(elements['#orbit-planet'].style.clipPath,/inset\(/);frame(1650);assert.match(elements['#scene'].innerHTML,/The Local Workspace/);assert.ok(+elements['#scene'].style.opacity<1,'incoming text gradually appears');frame(2900);assert.equal(elements['#flight-layer'].style.visibility,'hidden','flight hands off to terrain');assert.equal(elements['#scene'].style.opacity,'1','transition finishes at full opacity');wheel(120);assert.equal(requested,chapter,'momentum cannot skip chapters');for(const [key,fn] of [...timers]){timers.delete(key);fn()}wheel(-120);assert.equal(requested,0,'reverse wheel completes previous chapter');
+console.log('Scroll tests passed: direct page turns, momentum, reverse, multi-scene, render and footer.');

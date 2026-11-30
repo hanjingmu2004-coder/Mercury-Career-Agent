@@ -51,6 +51,7 @@ def test_small_window_edits_and_recovers_across_cli_processes(tmp_path):
         worker.start()
         env = {
             **os.environ,
+            "MERCURY_DEPENDENCY_SANDBOX": "0",
             "MERCURY_SESSION_DB": str(tmp_path / "sessions.db"),
             "MERCURY_LLM_PROVIDER": "compatible",
             "MERCURY_LLM_API_KEY": "local-test",
@@ -67,7 +68,7 @@ def test_small_window_edits_and_recovers_across_cli_processes(tmp_path):
         approved = [
             sys.executable,
             "-c",
-            "import mercury.__main__ as cli; cli.approve = lambda _: True; raise SystemExit(cli.main())",
+            "import mercury.cli.main as cli; cli.approve = lambda _: True; raise SystemExit(cli.main())",
         ]
 
         def run(command, *args):

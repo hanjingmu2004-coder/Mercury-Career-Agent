@@ -3,7 +3,7 @@ import pytest
 from mercury.context.budget import TokenBudget
 from mercury.execution.config import Settings
 from mercury.execution.runtime import HarnessError
-from mercury.tooling.model import ModelAdapter
+from mercury.services.models.adapter import ModelAdapter
 
 
 def test_model_budget_fails_closed_before_provider(monkeypatch):
@@ -13,7 +13,7 @@ def test_model_budget_fails_closed_before_provider(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Provider must not be called for oversized required input")
 
-    monkeypatch.setattr("mercury.tooling.model.httpx.Client", forbidden)
+    monkeypatch.setattr("mercury.services.models.adapter.httpx.Client", forbidden)
     with pytest.raises(HarnessError) as error:
         adapter.complete(
             [

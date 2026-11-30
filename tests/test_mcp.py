@@ -6,11 +6,11 @@ import sys
 
 import pytest
 
-from mercury.__main__ import main
-from mercury.tooling.mcp import MCPServices, load_config
-from mercury.tooling.model import ModelAdapter
-from mercury.tooling.registry import ToolCall
-from mercury.tooling.workspace import Workspace
+from mercury.cli.main import main
+from mercury.services.mcp.client import MCPServices, load_config
+from mercury.services.models.adapter import ModelAdapter
+from mercury.tools.contracts import ToolCall
+from mercury.tools.workspace import Workspace
 
 
 SERVER = """
@@ -150,7 +150,7 @@ def test_cli_exits_and_closes_stdio(tmp_path, monkeypatch):
     path = tmp_path / "mcp.json"
     path.write_bytes(config(tmp_path, demo=("normal", ["echo"])))
     monkeypatch.setenv("MERCURY_LLM_PROVIDER", "ollama")
-    monkeypatch.setattr("mercury.__main__.approve", lambda _: True)
+    monkeypatch.setattr("mercury.cli.main.approve", lambda _: True)
     replies = iter(
         [
             json.dumps({"tool": "mcp__demo__echo", "arguments": {"text": "closed"}}),
@@ -187,3 +187,20 @@ def test_cli_exits_and_closes_stdio(tmp_path, monkeypatch):
 def test_duplicate_config_service_keys_are_rejected():
     with pytest.raises(ValueError, match="Duplicate"):
         load_config(b'{"servers":{"demo":{"argv":["one"]},"demo":{"argv":["two"]}}}')
+
+
+def test_interactive_mcp_reconnect_preserves_plan_visibility(tmp_path, monkeypatch, capsys):
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    path = tmp_path / "mcp.json"
+    path.write_bytes(config(tmp_path, demo=("normal", ["echo"]), hidden=("normal", [])))
+    monkeypatch.setenv("MERCURY_LLM_PROVIDER", "ollama")
+    commands = iter(["/mcp", "/mcp reconnect", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    assert (
+        main(["--workspace", str(tmp_path), "--plan", "--no-save", "--mcp-config", str(path)]) == 0
+    )
+    output = capsys.readouterr().out
+    assert output.count("demo: connected (1 tools)") == 2
+    assert output.count("hidden: skipped_plan (0 tools)") == 2
+    assert (tmp_path / "demo").read_text() == "stdin closed"
+    assert not (tmp_path / "hidden").exists()
