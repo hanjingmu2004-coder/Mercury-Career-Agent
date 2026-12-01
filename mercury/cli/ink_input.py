@@ -1,8 +1,17 @@
 """Read Ink control messages independently of the active model request."""
 
+import json
 import os
 from queue import Queue
 from threading import Event, Thread
+
+
+class DraftTask(str):
+    """A task restricted to the plan tool catalog."""
+
+
+class SpecTask(str):
+    """A single task selected by the desktop specification scheduler."""
 
 
 class InkInput:
@@ -23,7 +32,19 @@ class InkInput:
                         self.cancelled.set()
                         self.lines.put(None)  # Wake an approval waiting for input.
                     else:
-                        self.lines.put(line.decode("utf-8").rstrip("\r"))
+                        text = line.decode("utf-8").rstrip("\r")
+                        if text.startswith(("\x1etask:", "\x1edraft:", "\x1espec:")):
+                            prefix, _, payload = text.partition(":")
+                            try:
+                                task = json.loads(payload)
+                            except ValueError:
+                                continue
+                            if isinstance(task, str):
+                                task = task.replace("\x1e", " ")
+                                kind = {"\x1edraft": DraftTask, "\x1espec": SpecTask}.get(prefix, str)
+                                self.lines.put(kind(task))
+                        else:
+                            self.lines.put(text)
         except (OSError, UnicodeError):
             pass
         finally:

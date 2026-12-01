@@ -1,13 +1,15 @@
 """Model and workspace tool loop for terminal coding sessions."""
 
 import json
+import os
 from uuid import uuid4
 
 from mercury.context.compaction import pending_commands
 from mercury.context.instructions import InstructionScope
-from mercury.execution.runtime import HarnessError, IncompleteModelResponse
+from mercury.execution.runtime import HarnessError, IncompleteModelResponse, ModelContextLimit, ModelOutputLimit
 from mercury.query.loop import local_run_request, run_query, tool_result_content
-from mercury.tools.contracts import ToolResult
+from mercury.query.verification import verification_command
+from mercury.tools.contracts import ToolCall, ToolResult
 
 
 class CodingAgent:
@@ -16,12 +18,13 @@ class CodingAgent:
         model,
         workspace,
         plan_only=False,
-        max_steps=16,
+        max_steps=None,
         on_tool=None,
         skill=None,
         lifecycle=None,
         scopes=(),
         on_tool_result=None,
+        on_progress=None,
     ):
         self.model = model
         self.workspace = workspace
@@ -29,6 +32,7 @@ class CodingAgent:
         self.max_steps = max_steps
         self.on_tool = on_tool or (lambda name: None)
         self.on_tool_result = on_tool_result
+        self.on_progress = on_progress
         self.skill = skill
         self.scopes = scopes
         workspace.activate_skill(skill)
@@ -75,7 +79,7 @@ class CodingAgent:
             ),
         }
 
-    def run(self, task, on_text=None, checkpoint=None, check_cancelled=None):
+    def run(self, task, on_text=None, checkpoint=None, check_cancelled=None, *, spec_task=False):
         current = [{"role": "user", "content": task}]
         task_id = uuid4().hex if self.lifecycle else None
         status = "failed"
@@ -87,13 +91,15 @@ class CodingAgent:
                 self.lifecycle.record("task_start", "started", taskId=task_id)
             if checkpoint is not None:
                 checkpoint(current)
-            answer, status = self.run_turn(current, on_text, checkpoint, task_id, check_cancelled)
+            answer, status = self.run_turn(current, on_text, checkpoint, task_id, check_cancelled, spec_task)
             return answer
         except (KeyboardInterrupt, HarnessError) as exc:
             if isinstance(exc, KeyboardInterrupt):
                 status = "cancelled"
                 message = "Turn cancelled by user."
             elif isinstance(exc, IncompleteModelResponse):
+                if not isinstance(exc, (ModelContextLimit, ModelOutputLimit)):
+                    status = "interrupted"
                 message = "Model output was interrupted before completion."
             else:
                 message = "Model request failed before a final response."
@@ -106,12 +112,13 @@ class CodingAgent:
             self.history.append(current)
             raise
         finally:
+            self.last_turn_status = status
             if self.lifecycle:
                 self.lifecycle.emit(
                     "task_end", status, taskId=task_id, invoke=status != "cancelled"
                 )
 
-    def run_turn(self, current, on_text, checkpoint, task_id, check_cancelled=None):
+    def run_turn(self, current, on_text, checkpoint, task_id, check_cancelled=None, spec_task=False):
         scope = InstructionScope(self.workspace, self.model.budget, self.scopes, self.skill)
         system = self.system
         if "open_html_preview" in self.catalog and local_run_request(current[0]["content"]):
@@ -134,12 +141,27 @@ class CodingAgent:
             checkpoint=checkpoint,
             check_cancelled=check_cancelled,
             plan_only=self.plan_only,
+            on_progress=self.on_progress,
+            on_tool_result=self.on_tool_result,
+            spec_task=spec_task,
+            get_verification=self.project_verification if spec_task and not self.plan_only else None,
             dispatch=lambda request: self.execute_request(
                 request, current, checkpoint, task_id, scope.check, check_cancelled
             ),
         )
         self.history.append(current)
         return outcome
+
+    def project_verification(self):
+        """Select an existing npm test script; execution stays in the tool pipeline."""
+        try:
+            manifest = json.loads(self.workspace.load(self.workspace.path("package.json")).decode("utf-8-sig"))
+        except (OSError, ValueError):
+            return None
+        scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+        if isinstance(scripts, dict) and isinstance(scripts.get("test"), str) and scripts["test"].strip():
+            return ToolCall(tool="run_command", arguments={"argv": ["npm.cmd" if os.name == "nt" else "npm", "test"]})
+        return None
 
     def execute_request(self, request, current, checkpoint, task_id, check_scope, check_cancelled=None):
         trace = None
@@ -189,6 +211,14 @@ class CodingAgent:
             )
             current.append({"role": "user", "content": tool_result_content(cancelled)})
             raise
+        if (
+            request.tool == "run_command" and verification_command(argv)
+            and result.status in {"completed", "execution_error"}
+        ):
+            result = ToolResult(result.name, result.status, {
+                **result.data,
+                "verification": result.status == "completed" and result.data.get("exitCode") == 0,
+            })
         if self.on_tool_result:
             self.on_tool_result(result)
         return result, trace

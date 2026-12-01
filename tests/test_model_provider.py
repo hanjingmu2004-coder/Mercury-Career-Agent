@@ -1,8 +1,21 @@
 import json
 
 import httpx
+import pytest
 from mercury.execution.config import Settings
+from mercury.execution.runtime import ModelContextLimit
 from mercury.services.models.adapter import ModelAdapter
+
+
+def test_streaming_context_length_rejection_is_recoverable(monkeypatch):
+    original = httpx.Client
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        400, json={"error": {"code": "context_length_exceeded"}},
+    ))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original(transport=transport, **kwargs))
+    adapter = ModelAdapter(Settings(llm_key="test"))
+    with pytest.raises(ModelContextLimit):
+        adapter.complete([{"role": "user", "content": "Continue"}], lambda _: None)
 
 
 def test_deepseek_default_uses_dedicated_key_and_official_endpoint(monkeypatch):
@@ -55,6 +68,22 @@ def test_deepseek_retries_empty_content_once(monkeypatch):
     assert ModelAdapter(settings).complete([{"role": "user", "content": "Hello"}]) == "Recovered"
     assert "thinking" not in payloads[0]
     assert payloads[1]["thinking"] == {"type": "disabled"}
+
+
+def test_deepseek_tool_repair_requests_nonstreaming_json(monkeypatch):
+    original = httpx.Client
+    action = '{"tool":"read_file","arguments":{"path":"app.py"}}'
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert payload["stream"] is False
+        assert payload["response_format"] == {"type": "json_object"}
+        assert payload["thinking"] == {"type": "disabled"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": action}}]})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+    adapter = ModelAdapter(Settings(llm_provider="deepseek", llm_key="test"))
+    assert adapter.repair_tool_request([{"role": "system", "content": "Return one JSON action."}]) == action
 
 
 def test_deepseek_recovers_truncated_tool_output_without_thinking(monkeypatch):

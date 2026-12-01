@@ -87,6 +87,8 @@ ToolStatus = Literal[
     "approval_denied",
     "hook_blocked",
     "scope_required",
+    "inspection_limit",
+    "verification_required",
     "execution_error",
     "cancelled",
 ]

@@ -96,9 +96,9 @@ def pending_commands(history):
     return unknown
 
 
-def fit_context(budget, system, history, current, suffix, tasks=()):
+def fit_context(budget, system, history, current, suffix, tasks=(), *, limit=None):
     base = [*system, current[0], *suffix]
-    available = budget.limit - budget.count(base)
+    available = (budget.limit if limit is None else limit) - budget.count(base)
     if available <= 0:
         return base
 
@@ -153,9 +153,6 @@ def fit_context(budget, system, history, current, suffix, tasks=()):
 
 def shorten_exchange(budget, group, capacity):
     request, response = group
-    available = capacity - budget.message_cost(request)
-    if available <= 0:
-        return None
     try:
         payload = json.loads(response["content"])
         tool = payload["toolResult"]
@@ -166,6 +163,10 @@ def shorten_exchange(budget, group, capacity):
                 "status",
                 "path",
                 "paths",
+                "snapshot",
+                "start",
+                "nextStart",
+                "nextOffset",
                 "exitCode",
                 "outcomeVerified",
                 "restoredPaths",
@@ -176,6 +177,16 @@ def shorten_exchange(budget, group, capacity):
             if key in data
         }
     except (ValueError, KeyError, TypeError):
+        return None
+    if budget.message_cost(request) > capacity // 2:
+        call, _ = ToolCall.parse(request["content"])
+        if call is None:
+            return None
+        evidence = evidence_for(call, payload)
+        request = {**request, "content": "Earlier tool call (already handled, do not replay): "
+                   + json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))}
+    available = capacity - budget.message_cost(request)
+    if available <= 0:
         return None
     preview = response["content"][: min(available, 1200)]
     while True:

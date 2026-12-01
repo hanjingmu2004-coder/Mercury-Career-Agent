@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from mercury.context.budget import TokenBudget
-from mercury.execution.runtime import HarnessError, IncompleteModelResponse, ModelOutputLimit
+from mercury.execution.runtime import HarnessError, IncompleteModelResponse, ModelContextLimit, ModelOutputLimit
 from mercury.tools.contracts import DSML_OPEN, TOOL_OBJECT_LINE
 
 
@@ -36,22 +36,31 @@ class ModelAdapter:
             raise HarnessError("Model returned no usable answer. Retry or narrow the task.", 502)
         return self.check_length(content)
 
-    def request_completion(self, messages, on_delta, *, compact=False):
+    def repair_tool_request(self, messages):
+        """Request a complete action without streaming partial tool text."""
+        if self.settings.llm_provider != "deepseek":
+            return self.complete(messages)
+        self.budget.enforce(messages)
+        return self.request_completion(messages, None, compact=True, json_only=True)
+
+    def request_completion(self, messages, on_delta, *, compact=False, json_only=False):
         ollama = self.settings.llm_provider == "ollama"
         try:
             url, headers, payload = self.request(messages, ollama, on_delta is not None)
             if compact:
                 payload["thinking"] = {"type": "disabled"}
+            if json_only:
+                payload["response_format"] = {"type": "json_object"}
             with httpx.Client(
                 timeout=self.settings.timeout, follow_redirects=False, trust_env=False
             ) as client:
                 if on_delta is None:
                     response = client.post(url, headers=headers, json=payload)
-                    response.raise_for_status()
+                    self.check_http_status(response)
                     content = self.read_reply(response.json(), ollama)
                 else:
                     with client.stream("POST", url, headers=headers, json=payload) as response:
-                        response.raise_for_status()
+                        self.check_http_status(response)
                         if "application/json" in response.headers.get("content-type", ""):
                             response.read()
                             content = self.read_reply(response.json(), ollama)
@@ -76,6 +85,20 @@ class ModelAdapter:
                 "Model service request failed. Check the configured endpoint and model.", 502
             ) from exc
         return content.strip() if isinstance(content, str) else ""
+
+    @staticmethod
+    def check_http_status(response):
+        if response.status_code == 413:
+            raise ModelContextLimit("The model rejected the input context size.")
+        if response.status_code in {400, 422}:
+            body = (response.content[:4096] if response.is_stream_consumed else
+                    next(response.iter_bytes(chunk_size=4096), b"")).lower()
+            if any(term in body for term in (
+                b"context_length_exceeded", b"maximum context length",
+                b"context window", b"prompt is too long", b"input is too long",
+            )):
+                raise ModelContextLimit("The model rejected the input context size.")
+        response.raise_for_status()
 
     @staticmethod
     def check_length(text, limited=False):

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mercury 工作台</title>
+  <link rel="stylesheet" href="/desktop.css">
+  <script defer src="/desktop.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="资源管理器">
+      <section id="explorer" class="explorer" aria-label="项目文件">
+        <div class="explorer-heading"><h2>资源管理器</h2><button type="button" id="refresh-files" aria-label="刷新文件列表">↻</button></div>
+        <div class="explorer-root" id="project-name">新项目</div>
+        <input type="search" id="file-search" placeholder="筛选文件" aria-label="筛选文件">
+        <div id="file-tree" class="file-tree"></div>
+      </section>
+      <div class="splitter left-splitter" role="separator" tabindex="0" aria-label="调整左栏宽度" aria-orientation="vertical" data-resize="left"></div>
+    </aside>
+    <section id="editor" class="editor" aria-label="代码预览" hidden>
+      <header class="editor-head">
+        <span id="source-path">代码预览</span>
+        <button type="button" id="refresh-source" disabled>刷新</button>
+        <button type="button" id="find-source" disabled>查找</button>
+        <button type="button" id="add-context" disabled>加入对话</button>
+      </header>
+      <div id="editor-tabs" class="editor-tabs" aria-label="打开的文件"></div>
+      <div class="code-find" id="code-find" hidden>
+        <input id="code-query" type="search" aria-label="在文件中查找" placeholder="在文件中查找">
+        <span id="code-matches"></span>
+        <button id="code-prev" type="button" aria-label="上一个匹配">↑</button>
+        <button id="code-next" type="button" aria-label="下一个匹配">↓</button>
+        <button id="code-close" type="button" aria-label="关闭查找">×</button>
+      </div>
+      <div class="source-frame">
+        <section id="project-home" class="project-home" aria-labelledby="project-home-title">
+          <img src="/assets/mercury-orbit.png" alt="">
+          <h1 id="project-home-title">Mercury.AI</h1>
+          <p>在右侧描述你要构建的项目。生成的文件会出现在左侧。</p>
+          <button id="focus-agent" type="button">开始项目</button>
+        </section>
+        <div id="source" class="source" tabindex="0" hidden></div>
+        <button type="button" id="minimap" class="minimap" aria-label="代码缩略图，点击跳转" hidden><canvas width="46" height="400"></canvas></button>
+      </div>
+      <footer id="source-status" class="source-status">只读预览</footer>
+    </section>
+    <main class="main">
+      <div class="splitter right-splitter agent-splitter" role="separator" tabindex="0" aria-label="调整 Agent 栏宽度" aria-orientation="vertical" data-resize="right"></div>
+      <header class="top">
+        <button id="toggle-sidebar" type="button" class="icon" aria-label="切换侧栏" aria-controls="sidebar">☰</button>
+        <span class="top-title" id="title">新项目</span>
+        <button id="show-chats" type="button" class="icon" aria-label="项目会话" title="项目会话">◷</button>
+        <button id="open-specs" type="button" class="icon" aria-label="规格与任务" title="规格与任务">☷</button>
+        <button type="button" id="toggle-view" class="icon" aria-label="切换项目与对话视图" title="切换项目与对话视图">◩</button>
+        <button id="toggle-panel" type="button" class="icon panel-toggle" aria-expanded="true" aria-controls="panel">执行记录 <span aria-hidden="true">◫</span></button>
+      </header>
+      <div class="conversation" id="conversation">
+        <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+          <div class="orbit"><img src="/assets/mercury-orbit.png" alt=""></div>
+          <h1 id="welcome-title">Mercury.AI</h1>
+          <p>从本地工作区开始。</p>
+          <div class="suggestions">
+            <button type="button" data-prompt="梳理这个仓库的架构和启动方式。">⌘ <span>了解代码库</span></button>
+            <button type="button" data-prompt="帮我本地跑起来，确认应用可以访问。">▷ <span>启动项目</span></button>
+            <button type="button" data-prompt="检查当前改动并指出可验证的问题。">◇ <span>审阅改动</span></button>
+          </div>
+        </section>
+        <section id="messages" class="messages" aria-label="对话内容" aria-live="polite"></section>
+        <div id="live-answer" class="messages" hidden></div>
+        <section id="live-checklists" class="live-checklists" aria-label="任务进度" hidden>
+          <div id="project-progress" hidden><h3>规格任务</h3><ul></ul></div>
+          <div id="turn-checklist" hidden><h3>本轮待办</h3><ul></ul></div>
+        </section>
+        <details id="turn-activity" class="turn-activity" hidden open>
+          <summary id="turn-summary">执行过程</summary>
+          <ol id="turn-events"></ol>
+        </details>
+      </div>
+      <form class="compose" id="compose">
+        <label class="sr-only" for="prompt">发送给 Mercury</label>
+        <div id="source-context" class="source-context" hidden><span id="attached-path"></span><button type="button" id="remove-context" aria-label="移除文件引用">×</button></div>
+        <textarea id="prompt" rows="2" maxlength="6000" placeholder="问 Mercury，或交给它一个编码任务…"></textarea>
+        <div class="compose-actions"><span id="provider">正在连接运行时</span><span class="key-guide">Shift + Enter 换行</span>
+          <button type="button" class="stop" id="stop" hidden>停止</button>
+          <button class="send" id="send" type="submit" aria-label="发送" disabled>↑</button>
+        </div>
+      </form>
+    </main>
+    <aside id="panel" class="panel" aria-label="执行记录">
+      <div class="splitter right-splitter panel-splitter" role="separator" tabindex="0" aria-label="调整执行记录栏宽度" aria-orientation="vertical" data-resize="right"></div>
+      <div class="panel-heading"><h2>执行记录</h2><span class="signal" aria-hidden="true"></span></div>
+      <label class="compare-label" for="compare">侧栏内容</label>
+      <select id="compare"><option value="">当前工具记录</option></select>
+      <div class="status" id="status" role="status">正在连接</div>
+      <section id="approval" class="approval" hidden>
+        <h3>操作审批</h3><pre id="approval-text"></pre>
+        <div><button id="deny" type="button">拒绝</button><button id="approve" type="button">批准本次</button></div>
+      </section>
+      <div id="activity" class="activity"></div>
+      <section id="comparison" class="activity comparison" aria-label="对照会话" hidden></section>
+    </aside>
+  </div>
+  <dialog id="chat-dialog" class="spec-dialog chat-dialog" aria-labelledby="chat-history-title">
+    <header><h2 id="chat-history-title">项目会话</h2><button type="button" id="close-chats" aria-label="关闭项目会话">×</button></header>
+    <button type="button" class="new-chat" id="new-chat"><span aria-hidden="true">＋</span> 新建项目 <kbd>Ctrl K</kbd></button>
+    <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话"></label>
+    <nav id="sessions" aria-label="最近会话"></nav>
+  </dialog>
+  <dialog id="spec-dialog" class="spec-dialog" aria-labelledby="spec-title">
+    <header><h2 id="spec-title">规格与任务</h2><button type="button" id="close-specs" aria-label="关闭规格管理">×</button></header>
+    <div class="spec-picker">
+      <label>已有规格 <select id="spec-list"><option value="">新建规格</option></select></label>
+      <label>目录名 <input id="spec-id" placeholder="例如 desktop-search" maxlength="48"></label>
+    </div>
+    <div class="spec-docs">
+      <label>需求与验收<textarea id="spec-requirements" rows="5"></textarea></label>
+      <label>技术设计<textarea id="spec-design" rows="5"></textarea></label>
+      <label>任务清单<textarea id="spec-tasks" rows="6" placeholder="- [ ] 实现搜索框"></textarea></label>
+    </div>
+    <div class="spec-toolbar">
+      <button type="button" id="load-draft">载入对话草稿</button>
+      <button type="button" id="save-spec">保存规格</button>
+      <button type="button" id="run-spec" disabled>顺序执行待办</button>
+    </div>
+    <p id="spec-run-state" role="status"></p>
+    <p id="spec-status" role="status"></p>
+    <div id="spec-task-list"></div>
+  </dialog>
+</body>
+</html>

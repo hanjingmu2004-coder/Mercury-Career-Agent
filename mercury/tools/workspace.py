@@ -9,6 +9,7 @@ from itertools import islice
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from mercury.tools.diff import diff_page
+from mercury.tools.node_launchers import NODE_RUNNERS
 from mercury.tools.contracts import PreparedAction, ToolCall, ToolExecutionError, ToolSpec
 from mercury.tools.registry import ToolRegistry
 
@@ -628,8 +630,14 @@ class Workspace:
         """Run exact arguments under the user's command policy, with approval by default."""
         if not args.argv[0] or any("\0" in arg for arg in args.argv):
             raise ValueError("Expected a non-empty executable and valid arguments.")
-        command = json.dumps(args.argv, ensure_ascii=False)
-        permission = self.command_permission(args.argv)
+        requested = args.argv
+        resolved = self.resolve_command(requested)
+        permission = self.command_permission(requested)
+        if resolved != requested:
+            if self.command_permission(resolved) == "deny":
+                permission = "deny"
+            args = args.model_copy(update={"argv": resolved})
+        command = json.dumps(resolved, ensure_ascii=False)
         return PreparedAction(
             run=lambda: self.execute_command(args),
             permission=permission,
@@ -640,6 +648,28 @@ class Workspace:
                 else {"status": "denied"}
             ),
         )
+
+    def resolve_command(self, argv):
+        name = argv[0].lower()
+        if os.name == "nt":
+            relative = argv[0].replace("\\", "/").removeprefix("./")
+            prefix = "node_modules/.bin/"
+            if relative.startswith(prefix):
+                runner = relative[len(prefix):].removesuffix(".cmd")
+                entry = NODE_RUNNERS.get(runner)
+                node = shutil.which("node.exe")
+                if entry and node:
+                    path = self.path(entry)
+                    if path.is_file():
+                        return [node, str(path), *argv[1:]]
+        if os.name == "nt" and name in {"npm", "npx"}:
+            launcher = shutil.which(name + ".cmd")
+            if launcher:
+                node = Path(launcher).with_name("node.exe")
+                cli = node.parent / "node_modules" / "npm" / "bin" / (name + "-cli.js")
+                if node.is_file() and cli.is_file():
+                    return [str(node), str(cli), *argv[1:]]
+        return argv
 
     def command_permission(self, argv):
         if argv in self.command_policy.deny:

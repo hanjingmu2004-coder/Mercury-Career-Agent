@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import unicodedata
-from mercury.cli.ink_input import InkInput
+from mercury.cli.ink_input import DraftTask, InkInput, SpecTask
 
 from mercury.execution.config import Settings
 from mercury.execution.runtime import HarnessError
@@ -66,6 +66,7 @@ def main(argv=None):
         help="Allow automatic wheel installs in a per-task WSL sandbox",
     )
     parser.add_argument("--ink", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--resume-if-present", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--command-policy", type=Path, help="Apply a trusted JSON command policy to this workspace"
     )
@@ -184,9 +185,13 @@ def main(argv=None):
             print(json.dumps(original, indent=2))
             return 0
         session_id, revision, history, saved_plan, saved_subtasks = None, 0, [], False, []
-        if args.resume:
+        resume = args.resume
+        if args.resume_if_present and sessions is not None and not resume:
+            saved = sessions.list()
+            resume = saved[0][0] if saved else None
+        if resume:
             session_id, revision, history, saved_plan, workspace.tasks, saved_subtasks = (
-                sessions.load(args.resume, include_subtasks=True)
+                sessions.load(resume, include_subtasks=True)
             )
         plan = saved_plan if args.plan is None else args.plan
         if mcp_config is not None:
@@ -209,6 +214,16 @@ def main(argv=None):
         if args.dependency_sandbox:
             dependency_sandbox = DependencySandbox()
             dependency_sandbox.register(workspace)
+        def report_tool_result(result):
+            details = {}
+            if "verification" in result.data and result.name == "run_command":
+                details["verification"] = result.data["verification"]
+            if result.name == "run_command" and isinstance(result.data.get("exitCode"), int):
+                details["exitCode"] = result.data["exitCode"]
+            event("tool_result", text=result.name, outcome=result.status, **details)
+            if result.name == "update_tasks" and result.status == "completed":
+                event("checklist", tasks=workspace.tasks)
+
         agent = CodingAgent(
             ModelAdapter(settings),
             workspace,
@@ -220,9 +235,8 @@ def main(argv=None):
             skill=skill,
             lifecycle=lifecycle,
             scopes=scopes,
-            on_tool_result=(
-                lambda result: event("tool_result", text=result.name, outcome=result.status)
-            ) if args.ink else None,
+            on_tool_result=report_tool_result if args.ink else None,
+            on_progress=(lambda phase, step: event("phase", phase=phase, step=step)) if args.ink else None,
         )
         agent.history = history
 
@@ -294,11 +308,16 @@ def main(argv=None):
                     on_text=output if stream else None,
                     checkpoint=save if sessions is not None else None,
                     check_cancelled=ink_input.check_cancelled if ink_input else None,
+                    spec_task=isinstance(task, SpecTask),
                 )
                 if args.ink:
                     event("answer", text=display(answer))
                 elif not streamed:
                     print(display(answer))
+            except HarnessError as exc:
+                if args.ink:
+                    event("turn_error", text=display(str(exc)))
+                raise
             finally:
                 try:
                     if streamed and not args.ink:
@@ -307,9 +326,20 @@ def main(argv=None):
                         save()
                 finally:
                     release_dependency_sandbox()
+                    if args.ink:
+                        event("turn_status", status=getattr(agent, "last_turn_status", "failed"))
 
         if args.ink:
             ink_input = InkInput(sys.stdin.fileno())
+            if resume:
+                restored = []
+                for turn in history[-40:]:
+                    if not turn:
+                        continue
+                    restored.append({"role": "user", "text": display(turn[0]["content"][:6000])})
+                    if len(turn) > 1 and turn[-1]["role"] == "assistant":
+                        restored.append({"role": "assistant", "text": display(turn[-1]["content"][:30000])})
+                event("history", messages=restored)
         if args.task and not ink_input:
             run_task(args.task)
             return 0
@@ -329,8 +359,22 @@ def main(argv=None):
                     continue
                 elif ink_input:
                     ink_input.cancelled.clear()
-                    event("ready", mode=mode_name(plan), provider=settings.llm_provider)
-                    task = ink_input.read().strip()
+                    event("ready", mode=mode_name(plan), provider=settings.llm_provider,
+                          session=session_id, checklist=workspace.tasks)
+                    incoming = ink_input.read()
+                    task = incoming.strip()
+                    if isinstance(incoming, SpecTask):
+                        if task:
+                            run_task(SpecTask(task))
+                        continue
+                    if isinstance(incoming, DraftTask):
+                        agent.set_mode(True)
+                        try:
+                            if task:
+                                run_task(task)
+                        finally:
+                            agent.set_mode(plan)
+                        continue
                 else:
                     task = input("mercury> ").strip()
                 command, _, value = task.partition(" ")

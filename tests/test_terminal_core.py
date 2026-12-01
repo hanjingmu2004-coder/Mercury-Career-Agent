@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 
@@ -6,12 +7,31 @@ import httpx
 import pytest
 
 from mercury.cli.main import main
+from mercury.cli.ink_input import DraftTask, InkInput, SpecTask
 from mercury.context.budget import TokenBudget
 from mercury.context.compaction import fit_context, tool_evidence
 from mercury.execution.config import Settings
 from mercury.execution.runtime import HarnessError
 from mercury.services.sessions.store import Sessions
 from mercury.services.models.adapter import ModelAdapter
+
+
+def test_ink_transport_preserves_multiline_desktop_input():
+    read_fd, write_fd = os.pipe()
+    transport = InkInput(read_fd)
+    os.close(read_fd)
+    message = "Explain this code:\n  print('Mercury')\n"
+    try:
+        os.write(write_fd, ("\x1etask:" + json.dumps(message) + "\n").encode("utf-8"))
+        os.write(write_fd, ("\x1edraft:" + json.dumps(message) + "\n").encode("utf-8"))
+        os.write(write_fd, ("\x1espec:" + json.dumps(message) + "\n").encode("utf-8"))
+    finally:
+        os.close(write_fd)
+    assert transport.read() == message
+    draft = transport.read()
+    assert isinstance(draft, DraftTask) and draft == message
+    spec = transport.read()
+    assert isinstance(spec, SpecTask) and spec == message
 
 
 def test_session_resume_is_scoped_and_revisions_prevent_lost_updates(tmp_path):

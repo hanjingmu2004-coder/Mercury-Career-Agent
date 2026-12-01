@@ -1,4 +1,5 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -10,8 +11,9 @@ import pytest
 
 from mercury.context.budget import TokenBudget
 from mercury.execution.config import Settings
-from mercury.execution.runtime import IncompleteModelResponse, ModelOutputLimit
+from mercury.execution.runtime import IncompleteModelResponse, ModelContextLimit, ModelOutputLimit
 from mercury.query.engine import CodingAgent
+from mercury.query.verification import verification_command
 from mercury.services.models.adapter import ModelAdapter
 from mercury.tools.workspace import CommandPolicy, Workspace
 
@@ -20,6 +22,7 @@ from mercury.tools.workspace import CommandPolicy, Workspace
 def repo(tmp_path):
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     (tmp_path / "app.py").write_bytes(b"first = 1\r\nsecond = 2\r\n")
+    (tmp_path / "verify.py").write_text("assert 6 * 7 == 42\n", encoding="utf-8")
     (tmp_path / ".gitignore").write_text("ignore.txt\n", encoding="utf-8")
     (tmp_path / "ignore.txt").write_text("second", encoding="utf-8")
     return tmp_path
@@ -39,6 +42,309 @@ class ScriptedModel:
 
 def tool(name, **arguments):
     return json.dumps({"tool": name, "arguments": arguments})
+
+
+@pytest.mark.parametrize(("argv", "expected"), [
+    (["bash", "-lc", "ls; echo ---; find src tests -type f 2>/dev/null | sort"], False),
+    (["bash", "-lc", "npx tsc --noEmit && npx vitest run src/core"], True),
+    (["bash", "-lc", "npx vitest run || true"], False),
+    (["bash", "-lc", "npx vitest run; exit 0"], False),
+    (["find", "src", "tests"], False),
+    (["echo", "--noEmit"], False),
+    (["pytest", "--collect-only"], False),
+    (["npx.cmd", "vitest", "list"], False),
+    (["npx.cmd", "tsc", "--noEmit"], True),
+    (["npm.cmd", "run", "test:frontend"], True),
+    (["node.exe", "node_modules/vitest/vitest.mjs", "run"], True),
+    (["node.exe", r".\node_modules\typescript\bin\tsc", "--noEmit"], True),
+    (["node.exe", "node_modules/vitest/vitest.mjs", "list"], False),
+    (["node.exe", "scripts/vitest.mjs", "run"], False),
+])
+def test_verification_command_classifies_execution_not_argument_keywords(argv, expected):
+    assert verification_command(argv) is expected
+
+
+def test_successful_inspection_command_does_not_finalize_a_spec(repo):
+    model = ScriptedModel(
+        tool("run_command", argv=[sys.executable, "-c", "print('listed tests')"]),
+        "Still missing.", "Still missing.", "Still missing.",
+    )
+    results = []
+    agent = CodingAgent(model, Workspace(repo, lambda _: True), on_tool_result=results.append)
+    assert "no successful tool receipt" in agent.run("Create sprite assets", spec_task=True)
+    assert agent.last_turn_status == "incomplete"
+    assert results[0].data["exitCode"] == 0
+    assert "verification" not in results[0].data
+
+
+def test_failed_spec_verification_keeps_diagnostic_reads_available(repo):
+    (repo / "verify.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    read = tool("read_file", path="app.py")
+    model = ScriptedModel(
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        read, read, read, "Blocked.", "Blocked.", "Blocked.",
+    )
+    calls = []
+    agent = CodingAgent(model, Workspace(repo, lambda _: True), on_tool=calls.append)
+    assert "no successful tool receipt" in agent.run("Verify selected task", spec_task=True)
+    assert calls == ["run_command", "read_file", "read_file", "read_file"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows npm launcher")
+def test_bare_npx_uses_installed_node_launcher_under_approval(repo):
+    approvals = []
+    workspace = Workspace(repo, lambda preview: approvals.append(preview) or True)
+    resolved = workspace.resolve_command(["npx", "--version"])
+    if resolved[0] == "npx":
+        pytest.skip("Standard Windows npm install not available")
+    result = workspace.call("run_command", {"argv": ["npx", "--version"]})
+    assert result["exitCode"] == 0
+    assert len(approvals) == 1 and "npx-cli.js" in approvals[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows npm launcher")
+@pytest.mark.parametrize("launcher", ["node_modules/.bin/vitest", r".\node_modules\.bin\vitest.cmd"])
+def test_local_node_launcher_uses_package_entry_under_approval(repo, launcher):
+    entry = repo / "node_modules" / "vitest" / "vitest.mjs"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("if (process.argv[2] !== 'run') process.exit(2);", encoding="utf-8")
+    approvals = []
+    workspace = Workspace(repo, lambda preview: approvals.append(preview) or True)
+    result = workspace.call("run_command", {"argv": [launcher, "run"]})
+    assert result["exitCode"] == 0
+    assert len(approvals) == 1 and "vitest.mjs" in approvals[0]
+
+
+def test_protocol_errors_leave_tool_budget_for_edit_and_verification(repo):
+    model = ScriptedModel(
+        tool("read_file", arguments={"path": ["app.py"]}),
+        'Before executing:\n' + tool("read_file", path="app.py"),
+        tool("unregistered_tool"),
+        tool("create_file", path="new.py", content="answer = 42\n"),
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        "Implemented and tested.",
+    )
+    approvals = []
+    workspace = Workspace(repo, lambda prompt: approvals.append(prompt) or True)
+    agent = CodingAgent(model, workspace, max_steps=2)
+    assert agent.run("Create new.py and test it") == "Implemented and tested."
+    assert (repo / "new.py").read_text() == "answer = 42\n"
+    assert len(approvals) == 2
+    assert "Put parameters directly inside arguments" in str(model.requests[1])
+
+
+def test_repeated_invalid_requests_have_a_separate_stop_reason(repo):
+    model = ScriptedModel(*([tool("unregistered_tool")] * 8), "No operation executed.")
+    workspace = Workspace(repo, lambda _: pytest.fail("Invalid requests cannot be approved"))
+    agent = CodingAgent(model, workspace, max_steps=1)
+    assert "Tool request repair limit reached." in agent.run("Create a new file")
+    assert len(model.requests) == 9
+
+
+def test_success_resets_repairs_and_nested_write_still_requires_approval(repo):
+    invalid = [tool("unregistered_tool")] * 7
+    model = ScriptedModel(
+        *invalid,
+        tool("read_file", path="app.py"),
+        *invalid,
+        tool("create_file", tool="create_file", arguments={"path": "new.py", "content": "answer = 42\n"}),
+        tool("run_command", arguments={"argv": [sys.executable, "verify.py"]}),
+        "Implemented and tested.",
+    )
+    approvals = []
+    agent = CodingAgent(model, Workspace(repo, lambda preview: approvals.append(preview) or True), max_steps=2)
+    assert agent.run("Create new.py and test it") == "Implemented and tested."
+    assert (repo / "new.py").read_text() == "answer = 42\n"
+    assert len(approvals) == 2
+
+
+def test_nested_write_respects_plan_and_denied_approval(repo):
+    request = tool("create_file", arguments={"path": "new.py", "content": "answer = 42\n"})
+    for plan, outcome in [(True, "mode_blocked"), (False, "approval_denied")]:
+        model = ScriptedModel(request, "No change.")
+        agent = CodingAgent(model, Workspace(repo, lambda _: False), plan_only=plan)
+        agent.run("Inspect the workspace")
+        assert json.loads(model.requests[-1][-1]["content"])["outcome"] == outcome
+        assert not (repo / "new.py").exists()
+
+
+def test_new_inspection_evidence_leaves_steps_to_write_and_verify(repo):
+    names = [f"module{index}.py" for index in range(20)]
+    for name in names:
+        (repo / name).write_text("value = 1", encoding="utf-8")
+    reads = [tool("read_file", path=name) for name in names]
+    model = ScriptedModel(
+        *reads,
+        tool("create_file", path="new.py", content="answer = 42\n"),
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        "Implemented and tested.",
+    )
+    approvals = []
+    workspace = Workspace(repo, lambda prompt: approvals.append(prompt) or True)
+    agent = CodingAgent(model, workspace, max_steps=2, plan_only=False)
+    assert agent.run("Create new.py and test it") == "Implemented and tested."
+    assert (repo / "new.py").exists()
+    assert len(approvals) == 2
+
+
+def test_progress_hook_stops_repeated_inspections(repo, monkeypatch):
+    monkeypatch.setenv("MERCURY_STALL_LIMIT", "3")
+    model = ScriptedModel(*([tool("read_file", path="app.py")] * 4), "No new evidence.")
+    agent = CodingAgent(model, Workspace(repo, lambda _: False))
+    assert "No new tool evidence after repeated attempts." in agent.run("Inspect app.py")
+    assert agent.last_turn_status == "incomplete"
+    assert len(model.requests) == 5
+
+
+def test_spec_task_can_verify_existing_work_with_other_project_tasks_open(repo):
+    model = ScriptedModel(
+        tool("update_tasks", tasks=[{"title": "Future phase", "status": "pending"}]),
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        "Current spec verified.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert agent.run("Review the current spec", spec_task=True) == "Current spec verified."
+    assert agent.last_turn_status == "completed"
+
+
+def test_spec_switches_repeated_inspection_to_verification_before_stall(repo):
+    read = tool("read_file", path="app.py")
+    model = ScriptedModel(
+        read, tool("read_file", path="app.py", count=100), read,
+        tool("run_command", argv=["bash", "-lc", "npx tsc --noEmit && npx vitest run 2>&1 | tail -n 20"]),
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        "Current spec verified.",
+    )
+    approvals, calls, phases, results = [], [], [], []
+    agent = CodingAgent(
+        model, Workspace(repo, lambda preview: approvals.append(preview) or True),
+        on_tool=calls.append, on_tool_result=results.append,
+        on_progress=lambda phase, step: phases.append(phase),
+    )
+    assert agent.run("Verify selected task", spec_task=True) == "Current spec verified."
+    assert calls == ["read_file", "read_file", "run_command"]
+    assert "verify" in phases
+    assert [result.name for result in results if result.status == "verification_required"] == ["read_file", "run_command"]
+    assert len(approvals) == 1
+
+
+def test_spec_finalizes_from_successful_receipt_when_later_reads_stall(repo, monkeypatch):
+    monkeypatch.setenv("MERCURY_STALL_LIMIT", "2")
+    test_command = tool("run_command", argv=[sys.executable, "verify.py"])
+    read = tool("read_file", path="app.py")
+    model = ScriptedModel(test_command, read, read, read)
+    phases = []
+    agent = CodingAgent(
+        model, Workspace(repo, lambda _: True),
+        on_progress=lambda phase, step: phases.append(phase),
+    )
+    assert "退出码 0" in agent.run("Verify selected task", spec_task=True)
+    assert agent.last_turn_status == "completed"
+    assert "finalize" in phases
+
+
+def test_spec_does_not_finalize_from_verification_before_a_later_write(repo, monkeypatch):
+    monkeypatch.setenv("MERCURY_STALL_LIMIT", "2")
+    test_command = tool("run_command", argv=[sys.executable, "verify.py"])
+    model = ScriptedModel(
+        test_command,
+        tool("create_file", path="new.py", content="answer = 42\n"),
+        tool("unregistered_tool"),
+        tool("unregistered_tool"),
+        "Needs another verification.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert "no successful tool receipt" in agent.run("Verify selected task", spec_task=True)
+    assert agent.last_turn_status == "incomplete"
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_spec_uses_project_test_script_when_model_keeps_reading(repo, approved):
+    (repo / "package.json").write_text(
+        json.dumps({"scripts": {"test": "node --version"}}), encoding="utf-8"
+    )
+    read = tool("read_file", path="app.py")
+    model = ScriptedModel(tool("create_file", path="new.py", content="pass"), read, read, read, "Finished.")
+    approvals, results = [], []
+    agent = CodingAgent(
+        model, Workspace(repo, lambda preview: approvals.append(preview) or
+                         (approved if '"test"' in preview else True)),
+        on_tool_result=results.append,
+    )
+    agent.run("Verify selected task", spec_task=True)
+    assert len(approvals) == 2
+    assert '"test"' in approvals[-1]
+    command = results[-1]
+    assert command.name == "run_command"
+    assert command.status == ("completed" if approved else "approval_denied")
+    if approved:
+        assert command.data["exitCode"] == 0
+    assert agent.last_turn_status == ("completed" if approved else "blocked")
+
+
+def test_spec_repairs_tool_request_and_implements_before_testing(repo):
+    class RepairingModel(ScriptedModel):
+        def repair_tool_request(self, messages):
+            assert "Recover the current task" in messages[-1]["content"]
+            return tool("create_file", path="new.py", content="answer = 42\n")
+
+    (repo / "verify.py").write_text("from new import answer\nassert answer == 42\n", encoding="utf-8")
+    model = RepairingModel(
+        '{"tool":"create_file","arguments":',
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        "Verified.",
+    )
+    approvals, phases = [], []
+    agent = CodingAgent(
+        model, Workspace(repo, lambda preview: approvals.append(preview) or True),
+        on_progress=lambda phase, step: phases.append(phase),
+    )
+    assert agent.run("Implement selected task", spec_task=True) == "Verified."
+    assert "repair" in phases
+    assert (repo / "new.py").read_text() == "answer = 42\n"
+    assert len(approvals) == 2
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_spec_retries_model_disconnect_after_verification_without_replaying_command(repo, recovers):
+    class DisconnectingModel(ScriptedModel):
+        def complete(self, messages):
+            response = super().complete(messages)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    disconnected = IncompleteModelResponse("Model connection closed before completion.")
+    model = DisconnectingModel(
+        tool("run_command", argv=[sys.executable, "verify.py"]),
+        disconnected,
+        "Verified." if recovers else disconnected,
+    )
+    approvals = []
+    agent = CodingAgent(model, Workspace(repo, lambda preview: approvals.append(preview) or True))
+    if recovers:
+        assert agent.run("Verify selected task", spec_task=True) == "Verified."
+        assert agent.last_turn_status == "completed"
+    else:
+        with pytest.raises(IncompleteModelResponse):
+            agent.run("Verify selected task", spec_task=True)
+        assert agent.last_turn_status == "interrupted"
+    assert len(approvals) == 1
+    assert "do not repeat finished operations" in model.requests[-1][-1]["content"]
+
+
+def test_duplicate_inspection_envelope_is_normalized_but_conflicting_name_is_rejected(repo):
+    model = ScriptedModel(
+        tool("read_file", tool="read_file", arguments={"path": "app.py"}),
+        tool("read_file", tool="create_file", arguments={"path": "app.py"}),
+        "Inspected.",
+    )
+    workspace = Workspace(repo, lambda _: pytest.fail("Inspection cannot request approval"))
+    agent = CodingAgent(model, workspace, max_steps=2)
+    assert agent.run("Inspect app.py") == "Inspected."
+    assert json.loads(model.requests[1][-1]["content"])["outcome"] == "completed"
+    assert json.loads(model.requests[1][-2]["content"]) == {"tool": "read_file", "arguments": {"path": "app.py"}}
+    assert json.loads(model.requests[2][-1]["content"])["outcome"] == "invalid_arguments"
 
 
 def test_prose_before_tool_request_gets_repaired_before_dispatch(repo):
@@ -164,6 +470,42 @@ def test_output_limit_retries_with_small_edits_before_any_tool_executes(repo):
     assert agent.run("Create a game") == "Done."
     assert calls == ["create_file"]
     assert any("successive small edit_file calls" in message["content"] for message in model.requests[1])
+
+
+def test_context_rejection_compacts_large_write_and_preserves_receipt(repo):
+    class ContextModel(ScriptedModel):
+        def complete(self, messages):
+            if len(self.requests) == 1:
+                self.requests.append(list(messages))
+                raise ModelContextLimit("Context limit")
+            return super().complete(messages)
+
+    calls, progress = [], []
+    model = ContextModel(tool("create_file", path="large.txt", content="x" * 14000), "File written.")
+    agent = CodingAgent(
+        model, Workspace(repo, lambda _: True), on_tool=calls.append,
+        on_progress=lambda phase, step: progress.append((phase, step)),
+    )
+    assert agent.run("Create a file") == "File written."
+    assert calls == ["create_file"] and (repo / "large.txt").stat().st_size == 14000
+    assert any(phase == "compact" for phase, _ in progress)
+    assert model.budget.count(model.requests[2]) < model.budget.count(model.requests[1])
+    assert any("confirmed_success" in message["content"] or '"status": "written"' in message["content"]
+               for message in model.requests[2])
+
+
+def test_reported_context_exhaustion_does_not_end_open_checklist(repo):
+    model = ScriptedModel(
+        tool("update_tasks", tasks=[{"title": "Write module", "status": "in_progress"}]),
+        "当前上下文预算已耗尽。",
+        tool("create_file", path="module.py", content="pass"),
+        tool("update_tasks", tasks=[{"title": "Write module", "status": "done"}]),
+        "Finished.",
+    )
+    agent = CodingAgent(model, Workspace(repo, lambda _: True))
+    assert agent.run("Continue the pending task") == "Finished."
+    assert (repo / "module.py").exists()
+    assert any("guessed context limit" in message["content"] for message in model.requests[2])
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -358,7 +700,7 @@ def test_list_excludes_files_deleted_from_working_tree(repo):
     (repo / "app.py").unlink()
     workspace = Workspace(repo, lambda preview: False)
     assert workspace.call("list_files", {"pattern": "*.py"}) == {
-        "paths": [],
+        "paths": ["verify.py"],
         "hasMore": False,
     }
 

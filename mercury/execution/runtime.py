@@ -14,3 +14,7 @@ class IncompleteModelResponse(HarnessError):
 
 class ModelOutputLimit(IncompleteModelResponse):
     """The provider ended generation at its output limit."""
+
+
+class ModelContextLimit(IncompleteModelResponse):
+    """The provider rejected the input context size."""

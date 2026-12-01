@@ -1,16 +1,27 @@
 """Project model context and drive the model/tool loop for one turn."""
 
 import json
+from itertools import count
 import re
 
 from mercury.context.compaction import fit_context
-from mercury.execution.runtime import HarnessError, ModelOutputLimit
+from mercury.execution.runtime import HarnessError, IncompleteModelResponse, ModelContextLimit, ModelOutputLimit
+from mercury.query.progress import ProgressHook
+from mercury.query.verification import verification_command
 from mercury.tools.contracts import DSML_OPEN, ToolCall, ToolResult
+
+PROTOCOL_ERRORS = {"invalid_request", "invalid_arguments", "unknown_tool"}
+INSPECTION_TOOLS = {"list_files", "search", "read_file", "git_diff"}
+ENVELOPE_TOOLS = INSPECTION_TOOLS | {"create_file", "edit_file", "edit_files", "run_command", "update_tasks"}
 
 FILE_CHANGES = {"create_file", "edit_file", "edit_files"}
 BLOCKED = {"approval_denied", "policy_denied", "hook_blocked"}
 VERIFY_REQUEST = re.compile(r"测试|验证|验收|\b(?:test|verify|validate|lint|typecheck)\b", re.I)
 VERIFY_COMMAND = re.compile(r"test|check|lint|validate|verify|build", re.I)
+CONTEXT_STOP = re.compile(
+    r"上下文(?:窗口|预算)?(?:已|即将)?(?:耗尽|不足|超限)|"
+    r"\bcontext (?:window|budget) (?:is |was )?(?:exhausted|full)\b", re.I,
+)
 LOCAL_RUN = re.compile(
     r"本地跑起来|本地运行|本地启动|预览$|(?:预览|打开).{0,24}(?:游戏|页面|浏览器|\.html)|"
     r"\b(?:preview|open|run|start|launch)\b.{0,40}(?:locally|\.html|browser|local server)",
@@ -63,48 +74,130 @@ def implementation_request(task):
 
 def run_query(
     *, model, system, history, current, scope, get_tasks, max_steps, on_text, checkpoint, dispatch,
-    check_cancelled=None, plan_only=True,
+    check_cancelled=None, plan_only=True, on_progress=None, on_tool_result=None, spec_task=False,
+    get_verification=None,
 ):
     task = current[0]["content"]
-    implementation = not plan_only and implementation_request(task)
+    implementation = not plan_only and (spec_task or implementation_request(task))
     launching = not plan_only and local_run_request(task)
     launched = False
-    needs_verification = implementation and bool(VERIFY_REQUEST.search(task))
+    needs_verification = implementation and (spec_task or bool(VERIFY_REQUEST.search(task)))
     changed = verified = tracks_checklist = blocked = False
+    unresolved_change = False
+    verification_failed = False
     retries = {}
     redirect = ""
     shortened_requests = 0
-    for step in range(max_steps + 1):
+    context_retries = 0
+    recovering_connection = False
+    connection_retried = False
+    fallback_attempted = False
+    repair_request = getattr(model, "repair_tool_request", None) if max_steps is None else None
+    repair_pending = repair_attempted = False
+    context_limit = model.budget.limit
+    tool_steps = protocol_errors = inspection_steps = 0
+    progress = ProgressHook()
+    for step in count():
+        stalled = progress.stalled >= progress.limit
+        finalizable = spec_task and verified and not blocked and not unresolved_change
         if check_cancelled:
             check_cancelled()
+        if finalizable and stalled:
+            answer = (
+                "当前规格任务的验证命令已成功退出（退出码 0）。"
+                "后续操作没有提供新证据，已根据本轮验证回执结束任务。"
+            )
+            current.append({"role": "assistant", "content": answer})
+            return answer, "completed"
+        step_limit = max_steps is not None and tool_steps >= max_steps
+        repairing = bool(
+            repair_request and not repair_attempted and not blocked and not finalizable and not step_limit
+            and (repair_pending or (stalled and implementation and not verified))
+        )
+        stop_reason = (
+            "Tool request repair limit reached." if stalled and protocol_errors >= progress.limit else
+            "No new tool evidence after repeated attempts." if stalled else
+            "Tool step budget reached." if step_limit else ""
+        )
+        if repairing:
+            repair_attempted = True
+            stop_reason = ""
         instruction = (
-            [{"role": "system", "content": "Tool budget exhausted. Summarize progress now."}]
-            if step == max_steps
+            [{"role": "system", "content": f"{stop_reason} Summarize confirmed progress. Do not request another tool."}]
+            if stop_reason
             else []
         )
-        if redirect and step < max_steps:
+        if redirect and not stop_reason:
             instruction = [{"role": "system", "content": (
                 f"{redirect} Continue now with one complete tool request. "
                 "Use the existing project stack. If blocked, name the blocker."
             )}]
+        if progress.verification_focus and not repairing and not stop_reason:
+            instruction.append({"role": "system", "content": (
+                "Verification phase for the selected specification task. Use the confirmed implementation "
+                "and project configuration. Request the next relevant test, build, or type check with "
+                "run_command now. Pass the verification executable and arguments directly; "
+                "directory listings, version checks and shell fallback commands are not verification. "
+                "If an in-scope edit is still required, request that edit first. "
+                "Do not repeat inspection or update the project-wide checklist. If verification cannot "
+                "be run, name the exact blocker. Do not claim success without a receipt."
+            )})
+        if finalizable and not stop_reason:
+            instruction.insert(0, {"role": "system", "content": (
+                "The selected task has a successful verification receipt in this turn. "
+                "Summarize the confirmed results and finish. Only make another tool request "
+                "if a specific acceptance condition still needs evidence. "
+                "Do not restart discovery or disregard the existing receipt."
+            )})
+        if repairing:
+            instruction.append({"role": "system", "content": (
+                'Recover the current task with one complete JSON action, for example '
+                '{"tool":"read_file","arguments":{"path":"actual/file"}}. '
+                "Use the exact schema. Do not put another tool or arguments object inside arguments. "
+                "Use confirmed evidence and choose the next necessary operation. If the requested implementation "
+                "is missing, request an edit before testing; if it exists, request relevant verification. "
+                'If you cannot proceed, return {"blocked":"the specific missing prerequisite"}.'
+            )})
+        if on_progress:
+            on_progress("repair" if repairing else "finalize" if finalizable and not stop_reason else
+                        "verify" if progress.verification_focus and not stop_reason else
+                        "retry" if redirect else "model", step + 1)
         redirect = ""
+        required = model.budget.count([system, current[0], *instruction])
         messages = fit_context(
             model.budget,
             [
                 system,
                 *scope.messages(
-                    model.budget.limit - model.budget.count([system, current[0], *instruction])
+                    context_limit - required
                 ),
             ],
             history,
             current,
             instruction,
             get_tasks(),
+            limit=context_limit,
         )
         try:
-            response = complete_response(model, messages, on_text, check_cancelled)
+            response = (repair_request(messages) if repairing else
+                        complete_response(model, messages, None if recovering_connection else on_text, check_cancelled))
+            recovering_connection = False
+        except ModelContextLimit:
+            sent = model.budget.count(messages)
+            next_limit = max(required + 256, sent * 3 // 4)
+            if context_retries >= 2 or stop_reason or next_limit >= sent:
+                raise
+            context_limit = next_limit
+            context_retries += 1
+            redirect = (
+                "The previous model request exceeded its context window. Use compacted receipts "
+                "and continue from the latest unfinished item. Recheck only missing evidence."
+            )
+            if on_progress:
+                on_progress("compact", step + 1)
+            continue
         except ModelOutputLimit:
-            if shortened_requests >= 2 or step == max_steps:
+            if shortened_requests >= 2 or stop_reason:
                 raise
             shortened_requests += 1
             redirect = (
@@ -114,18 +207,74 @@ def run_query(
                 "Preserve the requested file and behavior."
             )
             continue
+        except IncompleteModelResponse:
+            if not spec_task or not verified or blocked or connection_retried or stop_reason:
+                raise
+            connection_retried = recovering_connection = True
+            redirect = (
+                "The model connection ended after successful verification. Use the existing tool receipts, "
+                "do not repeat finished operations, and provide a final summary if the selected task is complete."
+            )
+            if check_cancelled:
+                check_cancelled()
+            continue
         if check_cancelled:
             check_cancelled()
         if not response:
+            if repairing:
+                progress.stalled += 1
+                continue
             raise HarnessError("Configure an Ollama or Chat Completions model.", 503)
         request, result = ToolCall.parse(response)
+        if repairing and request is None:
+            try:
+                outcome = json.loads(response)
+            except ValueError:
+                outcome = None
+            if isinstance(outcome, dict) and set(outcome) == {"blocked"} and isinstance(outcome["blocked"], str):
+                answer = "未完成 — " + outcome["blocked"].strip()[:600]
+                current.append({"role": "assistant", "content": answer})
+                return answer, "incomplete"
+            if result is None:
+                result = ToolResult.error("<request>", "invalid_request", "Recovery requires one JSON tool action.")
+        if (
+            get_verification and changed and not unresolved_change and not repairing
+            and not fallback_attempted and not verified and not blocked
+            and (progress.verification_focus or stalled)
+            and (max_steps is None or tool_steps < max_steps)
+            and (request is None or request.tool in INSPECTION_TOOLS | {"update_tasks"})
+        ):
+            fallback_attempted = True
+            fallback_request = get_verification()
+            if fallback_request is not None:
+                request, result = fallback_request, None
+                response = request.model_dump_json()
+                stalled, stop_reason = False, ""
+                if on_progress:
+                    on_progress("verify", step + 1)
         outstanding = []
+        reported_context_stop = (request is None and result is None and (implementation or tracks_checklist)
+                                 and not blocked and CONTEXT_STOP.search(response))
+        if reported_context_stop and context_retries < 2 and not stop_reason:
+            context_limit = min(context_limit, max(required + 256, model.budget.count(messages) * 3 // 4))
+            context_retries += 1
+            redirect = (
+                "Continue this task from confirmed receipts and the current checklist. "
+                "Do not stop based on a guessed context limit."
+            )
+            if on_progress:
+                on_progress("compact", step + 1)
+            continue
+        if reported_context_stop:
+            outstanding.append("The model did not resume after context recovery.")
         if implementation and not blocked:
-            if not changed:
+            if not changed and not spec_task:
                 outstanding.append("No file change or no-op edit was confirmed.")
             if needs_verification and not verified:
                 outstanding.append("The requested verification has no successful tool receipt.")
-            if tracks_checklist and any(item["status"] != "done" for item in get_tasks()):
+            if spec_task and unresolved_change:
+                outstanding.append("A requested file change did not complete.")
+            if not spec_task and tracks_checklist and any(item["status"] != "done" for item in get_tasks()):
                 outstanding.append("The current checklist still has unfinished items.")
         if launching and not launched and not blocked:
             outstanding.append(
@@ -134,18 +283,20 @@ def run_query(
             )
         if request is None and result is None and outstanding:
             reason = " ".join(outstanding)
-            if retries.get(reason, 0) < 2 and step < max_steps:
+            if retries.get(reason, 0) < 2 and not stop_reason:
+                if spec_task and needs_verification and not verified and not verification_failed:
+                    progress.focus_verification()
                 retries[reason] = retries.get(reason, 0) + 1
                 redirect = reason
                 continue
-        if (request is None and result is None) or step == max_steps:
+        if (request is None and result is None) or stop_reason:
             answer = (
                 response
                 if request is None and result is None
-                else ("Tool budget exhausted. Review the workspace before continuing.")
+                else f"{stop_reason} Review the workspace before continuing."
             )
-            if outstanding:
-                stop = "Step budget reached." if step == max_steps else "No further progress after automatic retries."
+            if outstanding or stalled:
+                stop = stop_reason or "No further progress after automatic retries."
                 summary = f"Incomplete — {stop} {' '.join(outstanding)}"
                 answer = summary if launching and not launched else f"{summary}\n\n{answer}"
             elif launching and blocked and not launched:
@@ -153,22 +304,42 @@ def run_query(
             current.append({"role": "assistant", "content": answer})
             if blocked:
                 return answer, "blocked"
-            return answer, "incomplete" if outstanding or request is not None or result is not None else "completed"
+            return answer, "incomplete" if outstanding or stalled or request is not None or result is not None else "completed"
 
         recorded = response
         if request is None:
             recorded = "[Malformed tool request]"
-        elif DSML_OPEN in response:
-            recorded = request.model_dump_json()
+        else:
+            normalized = normalize_tool_envelope(request)
+            if normalized is not request or DSML_OPEN in response:
+                recorded = normalized.model_dump_json()
+            request = normalized
         current.append({"role": "assistant", "content": recorded})
         trace = None
         if request is not None:
-            result, trace = dispatch(request)
-            if request.tool in FILE_CHANGES and result.status == "completed":
-                if result.data.get("status") in {"written", "unchanged"}:
-                    changed = True
-                if result.data.get("status") == "written":
+            verification = request.tool == "run_command" and verification_command(request.arguments.get("argv"))
+            repeated_inspection = not repairing and request.tool in INSPECTION_TOOLS | {"update_tasks"}
+            unrelated_command = request.tool == "run_command" and not verification
+            if progress.verification_focus and (repeated_inspection or unrelated_command):
+                result = ToolResult.error(
+                    request.tool, "verification_required",
+                    "Use existing evidence. Apply the pending edit, or run a direct test, build, or type check. "
+                    "Pass the program and arguments separately; do not wrap verification in an output pipeline.",
+                )
+                if on_tool_result:
+                    on_tool_result(result)
+            else:
+                result, trace = dispatch(request)
+            if request.tool in FILE_CHANGES:
+                written = result.status == "completed" and result.data.get("status") == "written"
+                unchanged = result.status == "completed" and result.data.get("status") == "unchanged"
+                unresolved_change = not (written or unchanged)
+                changed |= written or unchanged
+                if written:
                     verified = False
+                    verification_failed = False
+                    if spec_task and not progress.verification_focus:
+                        redirect = "If the selected change is ready, run its verification before further inspection."
             if request.tool == "update_tasks" and result.status == "completed":
                 tracks_checklist = True
             argv = request.arguments.get("argv")
@@ -179,19 +350,62 @@ def run_query(
                     result.data.get("status") in {"opened", "ready"}
                     or (command_kind == "entry" and result.data.get("exitCode") == 0)
                 )
-            verification = (
-                request.tool == "run_command" and isinstance(argv, list)
-                and any(VERIFY_COMMAND.search(str(arg)) for arg in argv[:3])
-            )
-            if verification:
-                verified = changed and result.status == "completed" and result.data.get("exitCode") == 0
+            if verification and result.status in {"completed", "execution_error"}:
+                verified = result.status == "completed" and result.data.get("exitCode") == 0
+                verification_failed = not verified
+                progress.release_verification()
+            if result.status == "scope_required":
+                progress.release_verification()
             if request.tool in FILE_CHANGES or verification or (launching and launch_tool):
                 blocked |= result.status in BLOCKED
+        if result.status in PROTOCOL_ERRORS:
+            protocol_errors += 1
+            repair_pending |= result.status in {"invalid_request", "invalid_arguments"}
+            result = ToolResult(result.name, result.status, {
+                **result.data,
+                "retryHint": (
+                    "No tool executed. Send one complete JSON request with a registered tool name. "
+                    "Put parameters directly inside arguments and follow the tool schema."
+                ),
+            })
+        elif result.status != "verification_required":
+            if result.status == "completed":
+                protocol_errors = 0
+            if implementation and request.tool in INSPECTION_TOOLS:
+                inspection_steps += 1
+                if not changed and inspection_steps in {4, 10}:
+                    redirect = (
+                        "Use the evidence already collected to make the smallest in-scope edit, "
+                        "or read only the exact missing file or lines needed for that edit."
+                    )
+            else:
+                tool_steps += 1
+        inspection = request is not None and request.tool in INSPECTION_TOOLS
+        new_evidence = progress.observe(request, result, inspection=inspection)
+        if new_evidence:
+            retries.clear()
+            repair_pending = repair_attempted = False
+        elif (
+            spec_task and needs_verification and not verified and not verification_failed and not blocked
+            and inspection and result.status == "completed"
+        ):
+            progress.focus_verification()
         current.append({"role": "user", "content": tool_result_content(result)})
         if checkpoint is not None:
             checkpoint(current)
         if trace is not None and trace.executed:
             trace.after(result.status)
+
+
+def normalize_tool_envelope(request: ToolCall) -> ToolCall:
+    """Unwrap one unambiguous duplicate envelope before normal validation and approval."""
+    args = request.arguments
+    if request.tool not in ENVELOPE_TOOLS or set(args) not in ({"arguments"}, {"tool", "arguments"}):
+        return request
+    inner = args["arguments"]
+    if args.get("tool", request.tool) != request.tool or not isinstance(inner, dict):
+        return request
+    return request.model_copy(update={"arguments": inner})
 
 
 def complete_response(model, messages, on_text, check_cancelled=None):
