@@ -220,6 +220,13 @@ def main(argv=None):
                 details["verification"] = result.data["verification"]
             if result.name == "run_command" and isinstance(result.data.get("exitCode"), int):
                 details["exitCode"] = result.data["exitCode"]
+            if result.name in {"read_file", "create_file", "edit_file", "git_diff"}:
+                path = result.data.get("path")
+                if isinstance(path, str) and len(path) <= 512:
+                    details["path"] = display(path)
+                line = result.data.get("startLine", result.data.get("start"))
+                if isinstance(line, int) and not isinstance(line, bool) and line > 0:
+                    details["line"] = line
             event("tool_result", text=result.name, outcome=result.status, **details)
             if result.name == "update_tasks" and result.status == "completed":
                 event("checklist", tasks=workspace.tasks)

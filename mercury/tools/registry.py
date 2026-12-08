@@ -1,6 +1,7 @@
 """Registry and budgeted model catalog for workspace tools."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from mercury.services.tools.orchestration import execute_tool
@@ -53,3 +54,53 @@ class ToolRegistry:
 
     def execute(self, request: ToolCall, **options):
         return execute_tool(self.specs, self.approve, request, **options)
+
+    def execute_batch(self, requests: list[ToolCall], *, max_workers=4, on_result=None, **options):
+        """Run explicitly safe adjacent reads concurrently, preserving result order.
+
+        Execution callbacks and traces may share mutable session state, so batches
+        using them run serially. The optional result callback runs on the caller
+        thread, in request order, after each parallel group has finished.
+        """
+        if max_workers < 1:
+            raise ValueError("max_workers must be positive.")
+        requests = list(requests)
+        results = []
+        pending = []
+        parallel = not any(value is not None and value is not False for key, value in options.items()
+                           if key != "plan_only")
+
+        def record(result):
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
+
+        def flush():
+            if not pending:
+                return
+            if len(pending) == 1:
+                record(self.execute(pending[0], **options))
+            else:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(pending))) as executor:
+                    for result in executor.map(lambda request: self.execute(request, **options), pending):
+                        record(result)
+            pending.clear()
+
+        for request in requests:
+            spec = self.specs.get(request.tool)
+            safe = parallel and spec is not None and spec.concurrency_safe is True and not spec.prepare_action
+            if safe:
+                try:
+                    if spec.validate:
+                        spec.validate(request.arguments)
+                    else:
+                        spec.schema.model_validate(request.arguments)
+                except Exception:
+                    safe = False
+            if safe:
+                pending.append(request)
+            else:
+                flush()
+                record(self.execute(request, **options))
+        flush()
+        return results

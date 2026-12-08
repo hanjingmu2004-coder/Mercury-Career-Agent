@@ -85,6 +85,33 @@ def test_writable_agent_has_file_tools_without_command_access(tmp_path, monkeypa
     assert (tmp_path / "app.py").read_text() == "pass"
 
 
+def test_budget_exhaustion_does_not_mark_subtask_completed(tmp_path, monkeypatch):
+    responses = iter([
+        json.dumps({"tool": "read_file", "arguments": {"path": "app.py"}}),
+        json.dumps({"tool": "read_file", "arguments": {"path": "app.py"}}),
+    ])
+    (tmp_path / "app.py").write_text("value = 1", encoding="utf-8")
+    monkeypatch.setattr(ModelAdapter, "complete", lambda self, messages: next(responses))
+    result = run_readonly(Settings(), tmp_path, "Inspect", 1)
+    assert result["status"] == "incomplete"
+    assert result["locations"] == [{"path": "app.py", "line": 1}]
+
+
+def test_incomplete_writable_result_cannot_be_applied_after_resume(tmp_path):
+    from mercury.tasks.manager import ApplyTask, Task
+
+    workspace = Workspace(tmp_path, lambda _: True)
+    tasks = Subtasks(workspace, Settings())
+    task_id = "a" * 32
+    tasks.tasks[task_id] = Task(None, None, result={"status": "incomplete"},
+                                worktree=tmp_path / "child", base="a" * 40, restored=True)
+    with pytest.raises(ValueError, match="Only completed"):
+        tasks.prepare_apply(ApplyTask(taskId=task_id, snapshot="b" * 64))
+    tasks.tasks[task_id].restored = False
+    with pytest.raises(ValueError, match="Only completed"):
+        tasks.prepare_apply(ApplyTask(taskId=task_id, snapshot="b" * 64))
+
+
 def write_fixture(settings, root, task, steps, writable):
     assert writable
     (root / "app.py").write_bytes(b"value = 2\n")

@@ -115,6 +115,7 @@ class StdioClient:
                 try:
                     frame = self.incoming.get(timeout=max(0, deadline - monotonic()))
                 except Empty as exc:
+                    self.cancel_request(request_id)
                     raise MCPError("MCP request timed out.") from exc
                 if frame is None:
                     raise MCPError("MCP service disconnected before responding.")
@@ -150,12 +151,24 @@ class StdioClient:
                 if not isinstance(message["result"], dict):
                     raise MCPError("Invalid MCP result.")
                 return message["result"]
+            self.cancel_request(request_id)
             raise MCPError("MCP request timed out.")
         except PeerError:
             raise
         except (MCPError, KeyboardInterrupt):
             self.close()
             raise
+
+    def cancel_request(self, request_id):
+        """Make a bounded attempt to notify a peer before closing a timed-out session."""
+        try:
+            self.send(
+                {"method": "notifications/cancelled",
+                 "params": {"requestId": request_id, "reason": "Request timed out."}},
+                monotonic() + min(self.timeout, 0.2),
+            )
+        except (MCPError, OSError):
+            pass
 
     def initialize(self):
         result = self.request(

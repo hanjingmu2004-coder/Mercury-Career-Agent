@@ -228,18 +228,18 @@ def test_spec_switches_repeated_inspection_to_verification_before_stall(repo):
     assert len(approvals) == 1
 
 
-def test_spec_finalizes_from_successful_receipt_when_later_reads_stall(repo, monkeypatch):
+def test_spec_keeps_successful_receipt_but_does_not_complete_on_stall(repo, monkeypatch):
     monkeypatch.setenv("MERCURY_STALL_LIMIT", "2")
     test_command = tool("run_command", argv=[sys.executable, "verify.py"])
     read = tool("read_file", path="app.py")
-    model = ScriptedModel(test_command, read, read, read)
+    model = ScriptedModel(test_command, read, read, read, "Could not confirm the task.")
     phases = []
     agent = CodingAgent(
         model, Workspace(repo, lambda _: True),
         on_progress=lambda phase, step: phases.append(phase),
     )
-    assert "退出码 0" in agent.run("Verify selected task", spec_task=True)
-    assert agent.last_turn_status == "completed"
+    assert "Incomplete" in agent.run("Verify selected task", spec_task=True)
+    assert agent.last_turn_status == "incomplete"
     assert "finalize" in phases
 
 

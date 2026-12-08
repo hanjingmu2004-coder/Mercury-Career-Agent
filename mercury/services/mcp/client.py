@@ -149,6 +149,11 @@ def discover(client, server_name, server, plan_only):
             if len(json.dumps(schema)) > 4000:
                 continue
             Draft202012Validator.check_schema(schema)
+            output_schema = tool.get("outputSchema")
+            if output_schema is not None:
+                if not isinstance(output_schema, dict) or len(json.dumps(output_schema)) > 4000:
+                    raise MCPError("Invalid or oversized MCP tool output schema.")
+                Draft202012Validator.check_schema(output_schema)
             full_name = f"mcp__{server_name}__{name}"
             description = tool.get("description")
             specs[full_name] = make_spec(
@@ -158,6 +163,7 @@ def discover(client, server_name, server, plan_only):
                 schema,
                 description[:250] if isinstance(description, str) else "",
                 plan_allowed,
+                output_schema,
             )
         cursor = page.get("nextCursor")
         if cursor is None:
@@ -169,9 +175,13 @@ def discover(client, server_name, server, plan_only):
     raise MCPError("MCP tool list exceeded the page limit.")
 
 
-def make_spec(client, full_name, name, schema, description, plan_allowed):
+def make_spec(client, full_name, name, schema, description, plan_allowed, output_schema=None):
     # No external schema retrieval. References resolve only within the supplied schema.
     validator = Draft202012Validator(schema, registry=Registry())
+    output_validator = (
+        Draft202012Validator(output_schema, registry=Registry())
+        if output_schema is not None else None
+    )
 
     def validate(arguments):
         try:
@@ -181,7 +191,7 @@ def make_spec(client, full_name, name, schema, description, plan_allowed):
 
     def prepare(arguments):
         return PreparedAction(
-            lambda: call_tool(client, name, arguments),
+            lambda: call_tool(client, name, arguments, output_validator),
             preview=f"Call external tool {full_name}\n" + json.dumps(arguments, ensure_ascii=False),
         )
 
@@ -191,7 +201,7 @@ def make_spec(client, full_name, name, schema, description, plan_allowed):
     )
 
 
-def call_tool(client, name, arguments):
+def call_tool(client, name, arguments, output_validator=None):
     result = client.request("tools/call", {"name": name, "arguments": arguments})
     content = result.get("content")
     is_error = result.get("isError", False)
@@ -220,4 +230,14 @@ def call_tool(client, name, arguments):
             data["truncated"] = True
     if is_error:
         raise ToolExecutionError("The MCP service reported a tool error.", data)
+    if output_validator is not None:
+        try:
+            if not isinstance(structured, dict):
+                raise ValueError("Structured content is missing.")
+            output_validator.validate(structured)
+        except (ValidationError, Unresolvable, RecursionError, ValueError) as exc:
+            raise ToolExecutionError(
+                "The MCP service returned a result that does not match its output schema.",
+                {**data, "executionStarted": True, "outcomeVerified": False},
+            ) from exc
     return data

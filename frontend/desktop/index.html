@@ -10,6 +10,7 @@
 <body>
   <div class="shell">
     <aside class="sidebar" id="sidebar" aria-label="资源管理器">
+      <div class="workbench-brand"><span class="brand-orbit" aria-hidden="true">◉</span><span><strong>MERCURY</strong><small>CODING WORKSPACE</small></span></div>
       <section id="explorer" class="explorer" aria-label="项目文件">
         <div class="explorer-heading"><h2>资源管理器</h2><button type="button" id="refresh-files" aria-label="刷新文件列表">↻</button></div>
         <div class="explorer-root" id="project-name">新项目</div>
@@ -50,10 +51,11 @@
       <header class="top">
         <button id="toggle-sidebar" type="button" class="icon" aria-label="切换侧栏" aria-controls="sidebar">☰</button>
         <span class="top-title" id="title">新项目</span>
+        <span class="agent-indicator"><span aria-hidden="true"></span> MERCURY</span>
         <button id="show-chats" type="button" class="icon" aria-label="项目会话" title="项目会话">◷</button>
         <button id="open-specs" type="button" class="icon" aria-label="规格与任务" title="规格与任务">☷</button>
         <button type="button" id="toggle-view" class="icon" aria-label="切换项目与对话视图" title="切换项目与对话视图">◩</button>
-        <button id="toggle-panel" type="button" class="icon panel-toggle" aria-expanded="true" aria-controls="panel">执行记录 <span aria-hidden="true">◫</span></button>
+        <button id="toggle-panel" type="button" class="icon panel-toggle" aria-expanded="false" aria-controls="panel" hidden>执行记录 <span aria-hidden="true">◫</span></button>
       </header>
       <div class="conversation" id="conversation">
         <section id="welcome" class="welcome" aria-labelledby="welcome-title">
@@ -76,9 +78,15 @@
           <summary id="turn-summary">执行过程</summary>
           <ol id="turn-events"></ol>
         </details>
+        <section id="approval" class="approval" aria-labelledby="approval-heading" hidden>
+          <h3 id="approval-heading">需要你的确认</h3>
+          <pre id="approval-text"></pre>
+          <div><button id="deny" type="button">拒绝</button><button id="approve" type="button">批准本次</button></div>
+        </section>
       </div>
       <form class="compose" id="compose">
         <label class="sr-only" for="prompt">发送给 Mercury</label>
+        <div id="connection-status" class="connection-status" role="status" hidden></div>
         <div id="source-context" class="source-context" hidden><span id="attached-path"></span><button type="button" id="remove-context" aria-label="移除文件引用">×</button></div>
         <textarea id="prompt" rows="2" maxlength="6000" placeholder="问 Mercury，或交给它一个编码任务…"></textarea>
         <div class="compose-actions"><span id="provider">正在连接运行时</span><span class="key-guide">Shift + Enter 换行</span>
@@ -87,16 +95,12 @@
         </div>
       </form>
     </main>
-    <aside id="panel" class="panel" aria-label="执行记录">
+    <aside id="panel" class="panel" aria-label="执行记录" hidden>
       <div class="splitter right-splitter panel-splitter" role="separator" tabindex="0" aria-label="调整执行记录栏宽度" aria-orientation="vertical" data-resize="right"></div>
       <div class="panel-heading"><h2>执行记录</h2><span class="signal" aria-hidden="true"></span></div>
       <label class="compare-label" for="compare">侧栏内容</label>
       <select id="compare"><option value="">当前工具记录</option></select>
       <div class="status" id="status" role="status">正在连接</div>
-      <section id="approval" class="approval" hidden>
-        <h3>操作审批</h3><pre id="approval-text"></pre>
-        <div><button id="deny" type="button">拒绝</button><button id="approve" type="button">批准本次</button></div>
-      </section>
       <div id="activity" class="activity"></div>
       <section id="comparison" class="activity comparison" aria-label="对照会话" hidden></section>
     </aside>

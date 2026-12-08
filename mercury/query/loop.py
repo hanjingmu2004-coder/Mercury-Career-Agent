@@ -1,6 +1,7 @@
 """Project model context and drive the model/tool loop for one turn."""
 
 import json
+from dataclasses import dataclass, field
 from itertools import count
 import re
 
@@ -72,10 +73,29 @@ def implementation_request(task):
     ))
 
 
+@dataclass
+class QueryState:
+    """Mutable state scoped to a single agent turn."""
+
+    context_limit: int
+    retries: dict[str, int] = field(default_factory=dict)
+    redirect: str = ""
+    context_retries: int = 0
+    shortened_requests: int = 0
+    recovering_connection: bool = False
+    connection_retried: bool = False
+    fallback_attempted: bool = False
+    repair_pending: bool = False
+    repair_attempted: bool = False
+    tool_steps: int = 0
+    protocol_errors: int = 0
+    inspection_steps: int = 0
+
+
 def run_query(
     *, model, system, history, current, scope, get_tasks, max_steps, on_text, checkpoint, dispatch,
     check_cancelled=None, plan_only=True, on_progress=None, on_tool_result=None, spec_task=False,
-    get_verification=None,
+    get_verification=None, dispatch_reads=None,
 ):
     task = current[0]["content"]
     implementation = not plan_only and (spec_task or implementation_request(task))
@@ -85,51 +105,35 @@ def run_query(
     changed = verified = tracks_checklist = blocked = False
     unresolved_change = False
     verification_failed = False
-    retries = {}
-    redirect = ""
-    shortened_requests = 0
-    context_retries = 0
-    recovering_connection = False
-    connection_retried = False
-    fallback_attempted = False
     repair_request = getattr(model, "repair_tool_request", None) if max_steps is None else None
-    repair_pending = repair_attempted = False
-    context_limit = model.budget.limit
-    tool_steps = protocol_errors = inspection_steps = 0
+    state = QueryState(context_limit=model.budget.limit)
     progress = ProgressHook()
     for step in count():
         stalled = progress.stalled >= progress.limit
         finalizable = spec_task and verified and not blocked and not unresolved_change
         if check_cancelled:
             check_cancelled()
-        if finalizable and stalled:
-            answer = (
-                "当前规格任务的验证命令已成功退出（退出码 0）。"
-                "后续操作没有提供新证据，已根据本轮验证回执结束任务。"
-            )
-            current.append({"role": "assistant", "content": answer})
-            return answer, "completed"
-        step_limit = max_steps is not None and tool_steps >= max_steps
+        step_limit = max_steps is not None and state.tool_steps >= max_steps
         repairing = bool(
-            repair_request and not repair_attempted and not blocked and not finalizable and not step_limit
-            and (repair_pending or (stalled and implementation and not verified))
+            repair_request and not state.repair_attempted and not blocked and not finalizable and not step_limit
+            and (state.repair_pending or (stalled and implementation and not verified))
         )
         stop_reason = (
-            "Tool request repair limit reached." if stalled and protocol_errors >= progress.limit else
+            "Tool request repair limit reached." if stalled and state.protocol_errors >= progress.limit else
             "No new tool evidence after repeated attempts." if stalled else
             "Tool step budget reached." if step_limit else ""
         )
         if repairing:
-            repair_attempted = True
+            state.repair_attempted = True
             stop_reason = ""
         instruction = (
             [{"role": "system", "content": f"{stop_reason} Summarize confirmed progress. Do not request another tool."}]
             if stop_reason
             else []
         )
-        if redirect and not stop_reason:
+        if state.redirect and not stop_reason:
             instruction = [{"role": "system", "content": (
-                f"{redirect} Continue now with one complete tool request. "
+                f"{state.redirect} Continue now with one complete tool request. "
                 "Use the existing project stack. If blocked, name the blocker."
             )}]
         if progress.verification_focus and not repairing and not stop_reason:
@@ -161,35 +165,35 @@ def run_query(
         if on_progress:
             on_progress("repair" if repairing else "finalize" if finalizable and not stop_reason else
                         "verify" if progress.verification_focus and not stop_reason else
-                        "retry" if redirect else "model", step + 1)
-        redirect = ""
+                        "retry" if state.redirect else "model", step + 1)
+        state.redirect = ""
         required = model.budget.count([system, current[0], *instruction])
         messages = fit_context(
             model.budget,
             [
                 system,
                 *scope.messages(
-                    context_limit - required
+                    state.context_limit - required
                 ),
             ],
             history,
             current,
             instruction,
             get_tasks(),
-            limit=context_limit,
+            limit=state.context_limit,
         )
         try:
             response = (repair_request(messages) if repairing else
-                        complete_response(model, messages, None if recovering_connection else on_text, check_cancelled))
-            recovering_connection = False
+                        complete_response(model, messages, None if state.recovering_connection else on_text, check_cancelled))
+            state.recovering_connection = False
         except ModelContextLimit:
             sent = model.budget.count(messages)
             next_limit = max(required + 256, sent * 3 // 4)
-            if context_retries >= 2 or stop_reason or next_limit >= sent:
+            if state.context_retries >= 2 or stop_reason or next_limit >= sent:
                 raise
-            context_limit = next_limit
-            context_retries += 1
-            redirect = (
+            state.context_limit = next_limit
+            state.context_retries += 1
+            state.redirect = (
                 "The previous model request exceeded its context window. Use compacted receipts "
                 "and continue from the latest unfinished item. Recheck only missing evidence."
             )
@@ -197,10 +201,10 @@ def run_query(
                 on_progress("compact", step + 1)
             continue
         except ModelOutputLimit:
-            if shortened_requests >= 2 or stop_reason:
+            if state.shortened_requests >= 2 or stop_reason:
                 raise
-            shortened_requests += 1
-            redirect = (
+            state.shortened_requests += 1
+            state.redirect = (
                 "The last tool request was cut off and did not execute. Keep each tool call small. "
                 "For a large new file, create a valid starter with a unique insertion marker, "
                 "then use successive small edit_file calls. For existing files, edit a small range. "
@@ -208,10 +212,10 @@ def run_query(
             )
             continue
         except IncompleteModelResponse:
-            if not spec_task or not verified or blocked or connection_retried or stop_reason:
+            if not spec_task or not verified or blocked or state.connection_retried or stop_reason:
                 raise
-            connection_retried = recovering_connection = True
-            redirect = (
+            state.connection_retried = state.recovering_connection = True
+            state.redirect = (
                 "The model connection ended after successful verification. Use the existing tool receipts, "
                 "do not repeat finished operations, and provide a final summary if the selected task is complete."
             )
@@ -225,7 +229,44 @@ def run_query(
                 progress.stalled += 1
                 continue
             raise HarnessError("Configure an Ollama or Chat Completions model.", 503)
-        request, result = ToolCall.parse(response)
+        requests, result = ToolCall.parse_batch(response)
+        if requests and len(requests) > 1:
+            if any(item.tool not in INSPECTION_TOOLS for item in requests):
+                requests = None
+                result = ToolResult.error(
+                    "<request>", "invalid_request",
+                    "Batch supports independent read-only tools. Send write and command requests individually.",
+                )
+            elif stop_reason or progress.verification_focus:
+                requests = None
+                result = ToolResult.error(
+                    "<request>", "invalid_request",
+                    "Read batch is unavailable while the task is stopping or awaiting verification.",
+                )
+            else:
+                results = dispatch_reads(requests) if dispatch_reads else None
+                for index, item in enumerate(requests):
+                    if check_cancelled:
+                        check_cancelled()
+                    current.append({"role": "assistant", "content": item.model_dump_json()})
+                    if results is None:
+                        batch_result, trace = dispatch(item)
+                    else:
+                        batch_result, trace = results[index], None
+                        if on_tool_result:
+                            on_tool_result(batch_result)
+                    if progress.observe(item, batch_result, inspection=True):
+                        state.retries.clear()
+                        state.repair_pending = state.repair_attempted = False
+                    current.append({"role": "user", "content": tool_result_content(batch_result)})
+                    if checkpoint:
+                        checkpoint(current)
+                    if trace is not None and trace.executed:
+                        trace.after(batch_result.status)
+                state.inspection_steps += len(requests)
+                state.protocol_errors = 0
+                continue
+        request = requests[0] if requests else None
         if repairing and request is None:
             try:
                 outcome = json.loads(response)
@@ -239,12 +280,12 @@ def run_query(
                 result = ToolResult.error("<request>", "invalid_request", "Recovery requires one JSON tool action.")
         if (
             get_verification and changed and not unresolved_change and not repairing
-            and not fallback_attempted and not verified and not blocked
+            and not state.fallback_attempted and not verified and not blocked
             and (progress.verification_focus or stalled)
-            and (max_steps is None or tool_steps < max_steps)
+            and (max_steps is None or state.tool_steps < max_steps)
             and (request is None or request.tool in INSPECTION_TOOLS | {"update_tasks"})
         ):
-            fallback_attempted = True
+            state.fallback_attempted = True
             fallback_request = get_verification()
             if fallback_request is not None:
                 request, result = fallback_request, None
@@ -255,10 +296,10 @@ def run_query(
         outstanding = []
         reported_context_stop = (request is None and result is None and (implementation or tracks_checklist)
                                  and not blocked and CONTEXT_STOP.search(response))
-        if reported_context_stop and context_retries < 2 and not stop_reason:
-            context_limit = min(context_limit, max(required + 256, model.budget.count(messages) * 3 // 4))
-            context_retries += 1
-            redirect = (
+        if reported_context_stop and state.context_retries < 2 and not stop_reason:
+            state.context_limit = min(state.context_limit, max(required + 256, model.budget.count(messages) * 3 // 4))
+            state.context_retries += 1
+            state.redirect = (
                 "Continue this task from confirmed receipts and the current checklist. "
                 "Do not stop based on a guessed context limit."
             )
@@ -283,11 +324,11 @@ def run_query(
             )
         if request is None and result is None and outstanding:
             reason = " ".join(outstanding)
-            if retries.get(reason, 0) < 2 and not stop_reason:
+            if state.retries.get(reason, 0) < 2 and not stop_reason:
                 if spec_task and needs_verification and not verified and not verification_failed:
                     progress.focus_verification()
-                retries[reason] = retries.get(reason, 0) + 1
-                redirect = reason
+                state.retries[reason] = state.retries.get(reason, 0) + 1
+                state.redirect = reason
                 continue
         if (request is None and result is None) or stop_reason:
             answer = (
@@ -339,7 +380,7 @@ def run_query(
                     verified = False
                     verification_failed = False
                     if spec_task and not progress.verification_focus:
-                        redirect = "If the selected change is ready, run its verification before further inspection."
+                        state.redirect = "If the selected change is ready, run its verification before further inspection."
             if request.tool == "update_tasks" and result.status == "completed":
                 tracks_checklist = True
             argv = request.arguments.get("argv")
@@ -359,8 +400,8 @@ def run_query(
             if request.tool in FILE_CHANGES or verification or (launching and launch_tool):
                 blocked |= result.status in BLOCKED
         if result.status in PROTOCOL_ERRORS:
-            protocol_errors += 1
-            repair_pending |= result.status in {"invalid_request", "invalid_arguments"}
+            state.protocol_errors += 1
+            state.repair_pending |= result.status in {"invalid_request", "invalid_arguments"}
             result = ToolResult(result.name, result.status, {
                 **result.data,
                 "retryHint": (
@@ -370,21 +411,21 @@ def run_query(
             })
         elif result.status != "verification_required":
             if result.status == "completed":
-                protocol_errors = 0
+                state.protocol_errors = 0
             if implementation and request.tool in INSPECTION_TOOLS:
-                inspection_steps += 1
-                if not changed and inspection_steps in {4, 10}:
-                    redirect = (
+                state.inspection_steps += 1
+                if not changed and state.inspection_steps in {4, 10}:
+                    state.redirect = (
                         "Use the evidence already collected to make the smallest in-scope edit, "
                         "or read only the exact missing file or lines needed for that edit."
                     )
             else:
-                tool_steps += 1
+                state.tool_steps += 1
         inspection = request is not None and request.tool in INSPECTION_TOOLS
         new_evidence = progress.observe(request, result, inspection=inspection)
         if new_evidence:
-            retries.clear()
-            repair_pending = repair_attempted = False
+            state.retries.clear()
+            state.repair_pending = state.repair_attempted = False
         elif (
             spec_task and needs_verification and not verified and not verification_failed and not blocked
             and inspection and result.status == "completed"

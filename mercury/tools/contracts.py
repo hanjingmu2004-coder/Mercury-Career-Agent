@@ -46,6 +46,49 @@ class ToolCall(BaseModel):
     arguments: dict
 
     @classmethod
+    def parse_batch(cls, response):
+        """Parse one complete JSON batch or a legacy single request."""
+        candidate = response.strip()
+        if candidate.startswith(("```json", "```")) and candidate.endswith("```"):
+            _, _, candidate = candidate.partition("\n")
+            candidate = candidate[:-3].strip()
+        if candidate.startswith(DSML_JSON):
+            candidate = candidate.removeprefix(DSML_JSON).strip()
+
+        # A batch is atomic: a malformed member invalidates the entire response.
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate JSON key.")
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError("Invalid JSON constant.")
+
+        try:
+            decoded = json.loads(candidate, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        except (ValueError, RecursionError):
+            decoded = None
+        if isinstance(decoded, dict) and "tool_calls" in decoded:
+            calls = decoded["tool_calls"]
+            if set(decoded) == {"tool_calls"} and isinstance(calls, list) and 0 < len(calls) <= 32:
+                try:
+                    return [cls.model_validate(call) for call in calls], None
+                except (ValidationError, RecursionError):
+                    pass
+            return None, ToolResult.error(
+                "<request>", "invalid_request", "Expected a complete tool_calls array of 1 to 32 valid requests."
+            )
+        if candidate.startswith("{") and re.search(r'"tool_calls"\s*:', candidate):
+            return None, ToolResult.error(
+                "<request>", "invalid_request", "Expected a complete tool_calls array of 1 to 32 valid requests."
+            )
+        call, error = cls.parse(response)
+        return ([call] if call is not None else None), error
+
+    @classmethod
     def parse(cls, response):
         candidate = response.strip()
         if candidate.startswith(("\x60\x60\x60json", "\x60\x60\x60")) and candidate.endswith(
@@ -129,3 +172,4 @@ class ToolSpec:
     plan_allowed: bool = False
     prepare_action: bool = False
     validate: Callable[[dict], None] | None = None
+    concurrency_safe: bool = False

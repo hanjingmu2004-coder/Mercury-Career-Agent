@@ -102,9 +102,7 @@ def run_agent(settings, root, task, steps, writable=False):
     agent = CodingAgent(ModelAdapter(settings), workspace, plan_only=not writable, max_steps=steps)
     answer = agent.run(task + "\nReturn a concise conclusion with file paths and line numbers.")
     return {
-        "status": (
-            "budget_exhausted" if answer.startswith("Tool budget exhausted.") else "completed"
-        ),
+        "status": agent.last_turn_status,
         "summary": answer[:2000],
         "locations": evidence(agent.history),
     }
@@ -408,6 +406,8 @@ class Subtasks:
     def prepare_apply(self, args):
         """Request separate approval to apply a previously reviewed patch to the main workspace."""
         task = self.writable_task(args.taskId)
+        if task.result["status"] != "completed":
+            raise ValueError("Only completed subtasks can be applied.")
         patch = task.patch
         if not patch or sha256(patch).hexdigest() != args.snapshot:
             raise ValueError("Review the patch and supply its matching snapshot first.")

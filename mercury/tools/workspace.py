@@ -143,10 +143,10 @@ class Workspace:
         self.tasks = []
         self.registry = ToolRegistry(
             {
-                "list_files": ToolSpec(ListFiles, self.list_files, plan_allowed=True),
-                "search": ToolSpec(Search, self.search, plan_allowed=True),
-                "read_file": ToolSpec(ReadFile, self.read_file, plan_allowed=True),
-                "git_diff": ToolSpec(GitDiff, self.git_diff, plan_allowed=True),
+                "list_files": ToolSpec(ListFiles, self.list_files, plan_allowed=True, concurrency_safe=True),
+                "search": ToolSpec(Search, self.search, plan_allowed=True, concurrency_safe=True),
+                "read_file": ToolSpec(ReadFile, self.read_file, plan_allowed=True, concurrency_safe=True),
+                "git_diff": ToolSpec(GitDiff, self.git_diff, plan_allowed=True, concurrency_safe=True),
                 "update_tasks": ToolSpec(TaskList, self.update_tasks, plan_allowed=True),
                 "edit_file": ToolSpec(EditFile, self.edit_file, prepare_action=True),
                 "edit_files": ToolSpec(EditFiles, self.edit_files, prepare_action=True),

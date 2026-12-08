@@ -62,7 +62,11 @@ function element(tag, text, className) {
 function traceRows(steps) {
   if (!Array.isArray(steps)) return [];
   return steps.filter(text => typeof text === 'string' && text.trim()).map(text => {
-    const row = element('li');
+    const row = element('li', undefined, 'trace-row');
+    const kind = /拒绝|失败|无效|中断/.test(text) ? 'error' :
+      /批准|确认|审批/.test(text) ? 'approval' :
+      /执行|完成|退出码/.test(text) ? 'tool' : 'phase';
+    row.dataset.kind = kind;
     row.append(element('span', text.trim(), 'trace-label'));
     return row;
   });
@@ -114,11 +118,18 @@ function render() {
   renderChecklists(chat);
   if (keepBottom) scroller.scrollTop = scroller.scrollHeight;
   byId('status').textContent = chat.status || '准备工作台';
+  const connectionStatus = byId('connection-status');
+  connectionStatus.hidden = !['offline', 'closed', 'starting'].includes(chat.phase);
+  connectionStatus.textContent = chat.status || '正在连接运行时';
   byId('provider').textContent = chat.provider ?
     `${chat.provider === 'ollama' ? 'Ollama 本地' : chat.provider === 'deepseek' ? 'DeepSeek' : '兼容 API'} · ${chat.mode === 'plan' ? '计划模式' : '编码模式'}` :
     '本地工作台';
-  byId('approval').hidden = chat.phase !== 'approval';
+  const approval = byId('approval');
+  const showApproval = chat.phase === 'approval';
+  const newlyShown = approval.hidden && showApproval;
+  approval.hidden = !showApproval;
   byId('approval-text').textContent = chat.approval || '';
+  if (newlyShown) approval.scrollIntoView({ block: 'nearest' });
   byId('stop').hidden = !['busy', 'approval'].includes(chat.phase);
   byId('send').disabled = chat.phase !== 'ready' || !byId('prompt').value.trim();
   byId('activity').replaceChildren(...chat.events.map(item => element(
@@ -242,7 +253,6 @@ async function selectChat(chat) {
     if (chat.phase === 'busy') chat.status = '正在处理任务';
     if (chat.phase === 'approval') {
       chat.status = '等待批准';
-      if (active === chat.id) showPanel(true);
     }
     chat.connected = true;
     if (active === chat.id) {
@@ -349,7 +359,9 @@ function receive(chat, event) {
       break;
     case 'tool_result': {
       const commandExited = Number.isInteger(event.exitCode);
-      const label = event.text + ' · ' + (commandExited ?
+      const location = typeof event.path === 'string' ? ' · ' + event.path +
+        (Number.isInteger(event.line) ? ':' + event.line : '') : '';
+      const label = event.text + location + ' · ' + (commandExited ?
         `退出码 ${event.exitCode}` : outcomes[event.outcome] || event.outcome);
       notice(label, event.outcome === 'completed' && (!commandExited || event.exitCode === 0));
       step(label);
@@ -364,7 +376,6 @@ function receive(chat, event) {
       chat.approval = event.text;
       chat.approvalId = event.approvalId;
       step('等待操作审批');
-      if (chat.id === active) showPanel(true);
       break;
     case 'approval_sent':
       chat.phase = 'busy';
@@ -446,7 +457,6 @@ async function poll() {
         chat.status = '等待操作审批';
         chat.approval = state.approval;
         chat.approvalId = state.approvalId;
-        if (previous !== 'approval' && chat.id === active) showPanel(true);
       } else if (state && previous !== state.phase) {
         chat.phase = state.phase;
         chat.approval = '';
@@ -1001,4 +1011,8 @@ fetch('/api/config').then(response => response.json()).then(async config => {
   try { if (localStorage.getItem('mercury-desktop-view') !== 'chat') switchView(true); else void refreshFiles(); }
   catch { switchView(true); }
   void poll();
-}).catch(() => { byId('status').textContent = '无法连接本地工作台。'; });
+}).catch(() => {
+  byId('status').textContent = '无法连接本地工作台。';
+  byId('connection-status').hidden = false;
+  byId('connection-status').textContent = '无法连接本地工作台，请重新启动服务。';
+});

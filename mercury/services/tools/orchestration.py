@@ -93,7 +93,12 @@ def dispatch_tool(
             if spec.prepare_action
             else PreparedAction(lambda: spec.handler(args), permission="allow")
         )
+        if spec.prepare_action and not isinstance(prepared, PreparedAction):
+            if not isinstance(prepared, dict) or prepared.get("status") != "unchanged":
+                raise ValueError("Prepared tool must return an action or an unchanged result.")
         if isinstance(prepared, PreparedAction):
+            if prepared.permission not in {"allow", "confirm", "deny"}:
+                raise ValueError("Prepared tool returned an invalid permission decision.")
             if prepared.permission == "deny":
                 return ToolResult(name, "policy_denied", prepared.denied_data)
             must_confirm = prepared.permission == "confirm" or require_confirmation

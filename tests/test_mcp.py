@@ -7,10 +7,55 @@ import sys
 import pytest
 
 from mercury.cli.main import main
-from mercury.services.mcp.client import MCPServices, load_config
+from mercury.services.mcp.client import MCPServices, call_tool, discover, load_config, Server
+from mercury.services.mcp.stdio import MCPError, StdioClient
 from mercury.services.models.adapter import ModelAdapter
-from mercury.tools.contracts import ToolCall
+from mercury.tools.contracts import ToolCall, ToolExecutionError
 from mercury.tools.workspace import Workspace
+
+
+def test_output_schema_validation_preserves_execution_uncertainty():
+    class Client:
+        def __init__(self, result):
+            self.result = result
+
+        def request(self, method, params):
+            if method == "tools/list":
+                return {"tools": [{
+                    "name": "calculate", "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "object", "required": ["value"],
+                                     "properties": {"value": {"type": "integer"}}},
+                }]}
+            return self.result
+
+    client = Client({"content": [], "structuredContent": {"value": 7}})
+    spec = discover(client, "service", Server(argv=["service"]), False)["mcp__service__calculate"]
+    assert spec.handler({}).run()["structuredContent"] == {"value": 7}
+    client.result = {"content": [], "structuredContent": {"value": "wrong"}}
+    with pytest.raises(ToolExecutionError) as error:
+        spec.handler({}).run()
+    assert error.value.data["executionStarted"] is True
+    assert error.value.data["outcomeVerified"] is False
+    client.result = {"content": [], "isError": True}
+    with pytest.raises(ToolExecutionError, match="reported a tool error"):
+        call_tool(client, "calculate", {})
+
+
+def test_timeout_sends_cancellation_before_closing():
+    from queue import Queue
+
+    client = StdioClient.__new__(StdioClient)
+    client.sequence = 0
+    client.timeout = 0.01
+    client.incoming = Queue()
+    messages = []
+    client.send = lambda message, deadline: messages.append(message)
+    client.close = lambda: messages.append("closed")
+    with pytest.raises(MCPError, match="timed out"):
+        client.request("tools/call", {"name": "example", "arguments": {}})
+    assert messages[1]["method"] == "notifications/cancelled"
+    assert messages[1]["params"]["requestId"] == messages[0]["id"]
+    assert messages[2] == "closed"
 
 
 SERVER = """
